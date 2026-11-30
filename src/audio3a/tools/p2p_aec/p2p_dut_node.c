@@ -954,6 +954,7 @@ static bool nvidia_bridge_start(NvidiaBridge *b, const char *model_path, const c
            g_cfg.nvidia_frames, g_cfg.nvidia_overlap_ms, g_cfg.nvidia_history_ms,
            8 * (g_cfg.nvidia_frames - 1) - g_cfg.nvidia_history_ms - g_cfg.nvidia_overlap_ms,
            bin_path, model_path, core_mask, dry_gain);
+    printf("[DUT-Main] Post-NVIDIA AGC: %s\n", g_cfg.bypass_post_nvidia_agc ? "bypassed" : "enabled");
     return true;
 }
 
@@ -1744,6 +1745,7 @@ int main(int argc, char **argv) {
     float custom_gains[MAX_MIC_CHANNELS];
     bool has_custom_gains = false;
     bool explicit_gain_override = false;
+    bool explicit_nvidia_post_agc = false;
     int selected_mic_idx = -1; /* -1: all mics array fusion; >=0: test specific single mic */
 
     const char *raw_multi_path = NULL;
@@ -1910,8 +1912,10 @@ int main(int argc, char **argv) {
             g_cfg.offline_pace = true;
         } else if (strcmp(argv[i], "--bypass-post-nvidia-agc") == 0) {
             g_cfg.bypass_post_nvidia_agc = true;
+            explicit_nvidia_post_agc = true;
         } else if (strcmp(argv[i], "--post-nvidia-agc") == 0) {
             g_cfg.bypass_post_nvidia_agc = false;
+            explicit_nvidia_post_agc = true;
 
         } else if (strcmp(argv[i], "--denoise-after-nvidia") == 0) {
             g_cfg.denoise_after_nvidia = true;
@@ -1927,8 +1931,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "--nvidia-frames must be 16 or 32\n");
         return 2;
     }
-    if (g_cfg.nvidia_history_ms < 0) g_cfg.nvidia_history_ms = g_cfg.nvidia_frames == 32 ? 48 : 16;
+    if (g_cfg.nvidia_history_ms < 0) g_cfg.nvidia_history_ms = g_cfg.nvidia_frames == 32 ? 64 : 16;
     if (g_cfg.nvidia_overlap_ms < 0) g_cfg.nvidia_overlap_ms = g_cfg.nvidia_frames == 32 ? 48 : 8;
+    if (!explicit_nvidia_post_agc) g_cfg.bypass_post_nvidia_agc = g_cfg.nvidia_frames == 32;
     int nvidia_window_ms = 8 * (g_cfg.nvidia_frames - 1);
     if (g_cfg.nvidia_history_ms % 8 || g_cfg.nvidia_overlap_ms % 8 ||
         g_cfg.nvidia_history_ms >= nvidia_window_ms ||

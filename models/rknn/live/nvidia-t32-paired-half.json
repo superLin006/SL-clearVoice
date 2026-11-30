@@ -1,0 +1,94 @@
+{
+  "weights_sha256": "c3c63e637ac757f62495ec1398e17b7e8e954b4fb55bbcede9ca62e57e3d234c",
+  "chosen_strength": 0.5,
+  "onnx_sha256": "49bf860fde7926c4a91c0d2e6d8802fd3f067b9b91223f13f703e1abae1ba3c8",
+  "exporter_sha256": "9ceede8fb48b0a71ef20017c1dbe3b974534b6dc3de62a4e14465cda798ad5c3",
+  "fp32_probes": [
+    {
+      "scale": 0.0,
+      "static_relative_rms": 3.1205838695314014e-06
+    },
+    {
+      "scale": 0.0001,
+      "static_relative_rms": 3.2109815037983935e-06
+    },
+    {
+      "scale": 0.02,
+      "static_relative_rms": 3.042307071154937e-06
+    },
+    {
+      "scale": 0.1,
+      "static_relative_rms": 3.2319981073669624e-06
+    },
+    {
+      "scale": 0.25,
+      "static_relative_rms": 3.348204018038814e-06
+    }
+  ],
+  "frames": 32,
+  "rknn_sha256": "a5e6cadcbc04e3da9b1afc53aca9f2ec29c924649aa038de4b80929b038c362b",
+  "rknn_size": 60081721,
+  "toolkit": "RKNN Toolkit2 2.3.2",
+  "name": "NVIDIA T32 paired-tuned, half parameter delta",
+  "weight_step": 650,
+  "frame_count": 32,
+  "window_ms": 248,
+  "history_ms": 64,
+  "overlap_ms": 48,
+  "stride_ms": 136,
+  "inference_steps": 1,
+  "gaussian_sampling": false,
+  "dry_gain": 0.0,
+  "frontend": "8-mic WPE and CPU DPDFNet2",
+  "post_nv_agc": false,
+  "rknn_runtime": "2.5.0",
+  "onnx_runtime": "1.24.4",
+  "fp16": true,
+  "file": "nvidia-t32-paired-half.rknn",
+  "sha256": "a5e6cadcbc04e3da9b1afc53aca9f2ec29c924649aa038de4b80929b038c362b",
+  "training": {
+    "training_setup": {
+      "seed": 28112817,
+      "steps": 650,
+      "lr": 6e-05,
+      "batch_pairs": 4,
+      "checkpoint_sha256": "2490b0a61abc0f24298708cebd941fb1bb71b5bb240d0bda073c244dc965512f",
+      "device": "NVIDIA GeForce RTX 4090",
+      "torch": "2.7.0+cu126",
+      "train_rows": 644,
+      "dev_rows": 45,
+      "trainable": 21002,
+      "validation_cases": 96,
+      "consistency_weight": 0.3,
+      "shift_ms": 80,
+      "scope": "GroupNorm affine and output projection, original graph"
+    },
+    "weight_selection": {
+      "step": 650,
+      "loss": 0.4069398045539856,
+      "grad": 0.3118988275527954,
+      "seconds": 49.11194971296936,
+      "by_condition": {
+        "clean": 0.2092418670654297,
+        "reverb": 0.4231943190097809,
+        "reverb_noise": 0.5346830487251282,
+        "noise": 0.5857701897621155
+      },
+      "supervised": 0.43822237849235535,
+      "consistency": 0.12645308673381805,
+      "objective": 0.47615830451250074,
+      "saved": "step-0650.pt",
+      "sha256": "c3c63e637ac757f62495ec1398e17b7e8e954b4fb55bbcede9ca62e57e3d234c"
+    },
+    "weight_delta_fraction": 0.5,
+    "corpus_manifest_sha256": "2a6a831206ef3bac2699845276d6e360f1a15ea8539e5b290288bfb3f2befc37",
+    "source_scripts": {
+      "train.py": "571e4cc3c901167c9c3e75c928bfb287260ccdd83ca3b9f35519c97260ca88d4",
+      "corpus.py": "8ad75113144d7fe633ff976021af6f662f0f047ec7fec8a0c521cc2f318c13c3",
+      "export_candidate.py": "f5c608376689133b3602a2f54759f2d07909a835ce1ca701f75d84ee69ba1025"
+    },
+    "ledger": "Training sources preserved in SL-clearVoice-results-20261128/t32-paired-training"
+  },
+  "upstream": "https://huggingface.co/nvidia/se_der_sb_16k_small",
+  "license": "CC-BY-NC-SA-4.0"
+}

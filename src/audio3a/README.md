@@ -1,25 +1,26 @@
 # Audio3A 整链构建与回放
 
-当前可独立构建 DPDFNet2 / RNNoise 入口。当前T32含归一化算子优化，权重不变，模型与校验值见 `models/rknn/live/`。需要 Python 3、C 编译器、ONNX Runtime C 头文件和目标平台共享库；编译器与库必须属于同一架构。
+整链默认使用半量 T32 H64、旁路末级 AGC、前级加入量 0%。需要 Python 3、目标架构的编译器、ONNX Runtime 与 RKNN 头文件和运行库，以及 AArch64 的 FFTW3f 静态库。本轮验证用 ONNX Runtime 1.24.4、RKNN Runtime 2.5.0 和驱动 0.9.8。
 
 ```sh
-python3 scripts/board/build_audio3a.py /path/to/bundle \
-  --cc /path/to/aarch64-linux-gnu-gcc \
-  --ort-include /path/to/include --ort-lib /path/to/aarch64/lib
+python3 scripts/board/build_audio3a.py out/rk3588-h64 \
+  --cc /path/to/aarch64-linux-gnu-gcc --cpu-flags=-march=armv8-a \
+  --ort-include /path/to/ort/include --ort-lib /path/to/aarch64/ort/lib \
+  --rk3588-bundle --rknn-include /path/to/rknn/include --rknn-lib /path/to/aarch64/rknn/lib \
+  --fftw-include /path/to/fftw/include --fftw-static /path/to/aarch64/libfftw3f.a
 ```
 
-构建产生 `bin/p2p_dut_node` 和 `BUILD.json`，记录源码、头文件与二进制 SHA256。模型和库：
+输入的 ONNX Runtime 和 RKNN 库分别以 `libonnxruntime.so`、`librknnrt.so` 名字提供。包内包含两个可执行文件、运行库、模型、启动脚本和许可。编译器、源码与二进制哈希写入 `BUILD.json`，文件校验写入 `RUNTIME_SHA256SUMS`。仓库模型 `nvidia-t32-paired-half.rknn` 安装到包内的 `models/nvidia-t32-spatial-norm.rknn`，两者 SHA256 相同。
 
-```text
-bundle/bin/p2p_dut_node
-bundle/bin/nvidia_sb_pcm
-bundle/models/dpdfnet2.onnx
-bundle/models/nvidia-t32-spatial-norm.rknn
-bundle/lib/libonnxruntime.so
-bundle/lib/librknnrt.so
+在 RK3588 上进入包目录进行校验和回放。
+
+```sh
+sh scripts/replay_audio3a.sh "$PWD" --verify-only
+sh scripts/run_g7_wpe_dpdfnet2_nvidia.sh --verify-only
+sh scripts/replay_audio3a.sh "$PWD" /absolute/input.raw10ch.wav /absolute/output.wav --pace
 ```
 
-NVIDIA 程序由 `scripts/board/build_live_pcm.sh` 构建；模型分别来自 `models/dpdfnet/`、`models/rknn/live/`。现有 DFNet3 / Sherpa 代码受 `AUDIO3A_OPTIONAL_DENOISERS` 控制，不属于此构建，需要另行提供实现与依赖。明确请求的 DPDF 模型缺失时会失败。
+`run_g7_wpe_dpdfnet2_nvidia.sh` 的实际启动会设置板载声卡、功放并替换音频进程。用 `--verify-only` 执行只读校验。在主机做回归时，只传原有 `--ort-include` 和 `--ort-lib` 即可构建 `p2p_dut_node`。DFNet3 / Sherpa 为独立可选后端。
 
 ## 两种处理顺序
 
@@ -30,20 +31,18 @@ sh scripts/board/replay_audio3a.sh /absolute/bundle input.raw10ch.wav output.wav
 sh scripts/board/replay_audio3a.sh /absolute/bundle input.raw10ch.wav reverse.wav --denoise-after-nvidia --dump-stages /absolute/reverse
 ```
 
-默认保留 DPDFNet2 → AGC②/门 → NVIDIA → AGC③。反序保留相同前级、AGC 参数及模型，将 DPDF 移到 NVIDIA 输出线程，在 AGC③之前处理。`13_post_nvidia_ans.wav` 是反序新增节点。前级到 `07_transient_xover.wav` 必须逐样本相同。
+默认路径为 DPDFNet2 → AGC②/门 → NVIDIA → 输出。反序将 DPDF 移到 NVIDIA 输出线程，启用末级 AGC 时在它之前处理。`13_post_nvidia_ans.wav` 是反序新增节点。前级到 `07_transient_xover.wav` 必须逐样本相同。
 
-接口仍是 PCM16，模型精度未改变。两种顺序皆无高斯采样、dry=0。T32 提供两档参数：默认 `AUDIO3A_NVIDIA_PROFILE=quality` 使用48ms历史/48ms交叠/152ms推进；
-`balanced` 使用64ms历史/48ms交叠/136ms推进。两档使用同一原权重T32模型，分别侧重保真和延迟。CPU 亲和性按 sysfs capacity 选择，也可用 `AUDIO3A_CPU_AFFINITY=1-4` 指定。
+两种顺序均以 PCM16 输出，单步推理、无高斯采样、dry=0。默认 `balanced` 为 H64，48 ms 交叠、136 ms 推进。用 `AUDIO3A_NVIDIA_PROFILE=quality` 可切到 H48，推进为 152 ms。两档使用同一半量 T32 模型。CPU 亲和性按 sysfs capacity 选择，也可用 `AUDIO3A_CPU_AFFINITY=1-4` 指定。
 
 T16/T32 由 `--nvidia-frames 16|32` 显式选择，默认32，运行器会校验实际模型帧数。
 `--nvidia-history-ms`、`--nvidia-overlap-ms` 可覆盖窗口裁剪；数值必须为8ms整数倍，
 且历史与两倍交叠之和不超过模型窗口。模型文件名不再参与参数选择。
 
-加 `--bypass-post-nvidia-agc` 可旁路 AGC③，保留前两级；`--post-nvidia-agc` 恢复。
-同一命令后出现的选项优先。两档均支持此选项，模型与前级不变。
+默认旁路 AGC③。加 `--post-nvidia-agc` 可开启，`--bypass-post-nvidia-agc` 可显式旁路。同一命令后出现的选项优先。
 
 ```sh
-AUDIO3A_NVIDIA_PROFILE=balanced sh scripts/board/replay_audio3a.sh /absolute/bundle input.raw10ch.wav output.wav --pace --bypass-post-nvidia-agc
+sh scripts/board/replay_audio3a.sh /absolute/bundle input.raw10ch.wav output.wav --pace
 ```
 
 脚本未接入 v4。`scripts/v4_post.sh` 是离线参考；`scripts/board/v4_live_pcm.c` 是另一套实时后级，二者不能视为逐样本相同。
@@ -66,4 +65,4 @@ python tests/check_chain_replay.py /path/to/native/bin/p2p_dut_node --model mode
 
 该检查用恒等管道替代 NVIDIA，不评价 NVIDIA 效果和速度；质量和 NPU 性能另用板端实测。
 
-本轮验收固定原始DPDF模型 dpdfnet2.onnx（ce35d602…487a9），默认回放脚本使用此文件。AUDIO3A_DPDF_MODEL=/absolute/other.onnx 可显式选择其他图，性能与音质需另验。两档全长结果及正式二进制检查见[本轮验收](../../docs/reviews/2026-11-27-t32-operator-validation.md)。
+本轮验收固定原始DPDF模型 dpdfnet2.onnx（ce35d602…487a9），默认回放脚本使用此文件。AUDIO3A_DPDF_MODEL=/absolute/other.onnx 可显式选择其他图，性能与音质需另验。默认 H64 整链结果见 [2026-11-30 复核](../../docs/reviews/2026-11-30-h64-realtime.md)。

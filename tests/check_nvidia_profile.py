@@ -24,8 +24,8 @@ while True:
  base=[str(a.binary),'--no-dereverb','--ans','dpdfnet','--dpdfnet-model',str(a.model),
        '--nvidia','--nvidia-bin',str(worker),'--nvidia-rknn',str(model)]
  for name,options,expected in [
-  ('default',[],(['48','48'],'32')),
-  ('history64',['--nvidia-history-ms','64'],(['48','64'],'32')),
+  ('default',[],(['48','64'],'32')),
+  ('history48',['--nvidia-history-ms','48'],(['48','48'],'32')),
   ('history80',['--nvidia-history-ms','80'],(['48','80'],'32')),
   ('t16',['--nvidia-frames','16'],(['8','16'],'16'))]:
   log=d/f'{name}.json'

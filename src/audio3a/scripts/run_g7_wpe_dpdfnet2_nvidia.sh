@@ -5,6 +5,18 @@ SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 PACKAGE_DIR=$(cd "${SCRIPT_DIR}/.." && pwd)
 BIN="${PACKAGE_DIR}/bin/p2p_dut_node"
 
+if [ "$#" -eq 1 ] && [ "$1" = "--verify-only" ]; then
+    (cd "$PACKAGE_DIR" && sha256sum -c RUNTIME_SHA256SUMS)
+    exit 0
+fi
+
+# Select latency/quality explicitly; the model filename does not select geometry.
+case "${AUDIO3A_NVIDIA_PROFILE:-balanced}" in
+    quality) NVIDIA_HISTORY_MS=48 ;;
+    balanced) NVIDIA_HISTORY_MS=64 ;;
+    *) echo "AUDIO3A_NVIDIA_PROFILE must be quality or balanced" >&2; exit 2 ;;
+esac
+
 if [ ! -x "${BIN}" ]; then
     chmod +x "${BIN}" 2>/dev/null || true
 fi
@@ -34,13 +46,6 @@ echo "    扬声器设备: hw:3,0"
 echo "    消混响配置: 80Hz HPF + 8-Mic WPE + DPDFNet2 + 3-Core NPU NVIDIA T32 ODE 级联"
 echo "    自动录音保存: /tmp/dut_raw10ch.wav (原声) & /tmp/dut_clean.wav (3A后)"
 echo "=================================================================="
-
-# Select latency/quality explicitly; the model filename does not select geometry.
-case "${AUDIO3A_NVIDIA_PROFILE:-quality}" in
-    quality) NVIDIA_HISTORY_MS=48 ;;
-    balanced) NVIDIA_HISTORY_MS=64 ;;
-    *) echo "AUDIO3A_NVIDIA_PROFILE must be quality or balanced" >&2; exit 2 ;;
-esac
 
 NV_BIN="${PACKAGE_DIR}/bin/nvidia_sb_pcm"
 if [ ! -x "$NV_BIN" ]; then NV_BIN="${PACKAGE_DIR}/bin/nvidia_sb_ode_pcm"; fi
@@ -83,6 +88,7 @@ exec ${CMD_PREFIX} "${BIN}" \
     --nvidia-overlap-ms 48 \
     --nvidia-core-mask 7 \
     --nvidia-dry-gain 0.000 \
+    --bypass-post-nvidia-agc \
     --record-raw /tmp/dut_raw10ch.wav \
     --record-clean /tmp/dut_clean.wav \
     "$@"

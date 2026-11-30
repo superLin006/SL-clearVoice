@@ -1,8 +1,12 @@
 #!/bin/sh
 # Offline replay only: no ALSA, GPIO, killall, or source recording modification.
 set -eu
+if [ "$#" -eq 2 ] && [ "$2" = "--verify-only" ]; then
+    (cd "$1" && sha256sum -c RUNTIME_SHA256SUMS)
+    exit 0
+fi
 if [ "$#" -lt 3 ]; then
-    echo "Usage: replay_audio3a.sh BUNDLE INPUT.wav OUTPUT.wav [--pace] [--denoise-after-nvidia] [--mic-pregain GAIN] [--dump-stages DIR]" >&2
+    echo "Usage: replay_audio3a.sh BUNDLE --verify-only | BUNDLE INPUT.wav OUTPUT.wav [--pace] [--denoise-after-nvidia] [--mic-pregain GAIN] [--dump-stages DIR]" >&2
     exit 2
 fi
 bundle=$1
@@ -26,7 +30,7 @@ if [ -z "${AUDIO3A_CPU_AFFINITY:-}" ]; then
     AUDIO3A_CPU_AFFINITY=${cores:-0}
 fi
 # Select latency/quality explicitly; the model filename does not select geometry.
-case "${AUDIO3A_NVIDIA_PROFILE:-quality}" in
+case "${AUDIO3A_NVIDIA_PROFILE:-balanced}" in
     quality) NVIDIA_HISTORY_MS=48 ;;
     balanced) NVIDIA_HISTORY_MS=64 ;;
     *) echo "AUDIO3A_NVIDIA_PROFILE must be quality or balanced" >&2; exit 2 ;;
@@ -43,4 +47,4 @@ exec taskset -c "$AUDIO3A_CPU_AFFINITY" "$binary" \
     --nvidia-bin "$bundle/bin/nvidia_sb_pcm" \
     --nvidia-core-mask 7 --nvidia-dry-gain 0 --nvidia-frames 32 \
     --nvidia-history-ms "$NVIDIA_HISTORY_MS" --nvidia-overlap-ms 48 \
-    --offline-wav "$input" "$output" "$@"
+    --bypass-post-nvidia-agc --offline-wav "$input" "$output" "$@"

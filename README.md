@@ -1,6 +1,6 @@
 # SL-clearVoice
 
-当前模型已更新为原权重 T32 归一化算子优化版。六段完整实录（467.104秒/档）验证：默认保真档音质预测与旧版几乎一致，NPU块均值约116→104ms；平衡档提供较低延迟。估计内容延迟P95分别约415ms和399–400ms，尚未包含声卡/网络。详见[本轮验收](docs/reviews/2026-11-27-t32-operator-validation.md)。
+当前整链默认使用**半量 T32 H64，旁路末级 AGC，前级加入量为 0%**。64 ms 历史、48 ms 交叠，每块推进 136 ms。构建会把已验收的半量权重和 DPDFNet2 一起放入包，模型与运行库均可按包内清单校验。见 [H64 实时回放与交付审查](docs/reviews/2026-11-30-h64-realtime.md)。
 
 RK3588 会议室语音增强整套链路的研究与交付仓库。
 
@@ -14,14 +14,14 @@ RK3588 会议室语音增强整套链路的研究与交付仓库。
   → 多通道 RLS-WPE → 空间融合 → NeuralRES
   → AGC①(pre-ANS) → 瞬态交叉 → DPDFNet2(降噪, CPU)
   → AGC② → 平滑门 → NVIDIA T32(增强/去混响, NPU)
-  → AGC③(post-NV) → 当前实时输出
+  → 当前实时输出（末级 AGC 可显式开启）
   → [可选独立实验：实时 v4 / 离线 v4]
 ```
 
 | 模块 | 位置 | 说明 |
 | --- | --- | --- |
 | 链路编排 | `src/audio3a/tools/p2p_aec/p2p_dut_node.c` | 板端主程序，含分级 dump |
-| AGC | `src/audio3a/src/adaptive_agc.c` | 三级，含向下扩展 |
+| AGC | `src/audio3a/src/adaptive_agc.c` | 降噪前后各一级，末级可选 |
 | 降噪 | `models/dpdfnet/` | DPDFNet2 |
 | 去混响 | `models/rknn/live/` | NVIDIA T32，NPU |
 | V4 后处理 | `scripts/v4_post.sh` | 离线参考，当前启动脚本未串入 |

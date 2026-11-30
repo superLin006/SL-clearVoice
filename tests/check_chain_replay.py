@@ -21,16 +21,20 @@ with tempfile.TemporaryDirectory(prefix='sl-chain-check-') as tmp:
   f.setparams((10,2,16000,0,'NONE',''));f.writeframes(audio.tobytes())
  base=[str(a.binary),'--wpe','--no-dereverb','--ans','dpdfnet','--dpdfnet-model',str(a.model),'--mic-pregain','1',
        '--nvidia','--nvidia-bin',str(worker),'--nvidia-rknn',str(d/'dummy-t32.rknn')]
- for name in ['pre','post','bypass','restore_agc']:
+ for name in ['pre','post','bypass','enabled_agc','restore_agc']:
   (d/name).mkdir()
   cmd=base+['--offline-wav',str(d/'input.wav'),str(d/name/'output.wav'),'--dump-stages',str(d/name)]
   if name=='post':cmd+=['--denoise-after-nvidia']
   if name=='bypass':cmd+=['--bypass-post-nvidia-agc']
+  if name=='enabled_agc':cmd+=['--post-nvidia-agc']
   if name=='restore_agc':cmd+=['--bypass-post-nvidia-agc','--post-nvidia-agc']
   r=subprocess.run(cmd,capture_output=True,text=True,timeout=20)
   assert r.returncode==0,r.stderr
+  expected_agc = 'enabled' if name in ('enabled_agc','restore_agc') else 'bypassed'
+  assert f'[DUT-Main] Post-NVIDIA AGC: {expected_agc}' in r.stdout,r.stdout
   with wave.open(str(d/name/'output.wav')) as f:assert f.getnframes()==n
- assert (d/'pre/output.wav').read_bytes()==(d/'restore_agc/output.wav').read_bytes(),'AGC restore differs'
+ assert (d/'pre/output.wav').read_bytes()==(d/'bypass/output.wav').read_bytes(),'Default AGC bypass differs'
+ assert (d/'enabled_agc/output.wav').read_bytes()==(d/'restore_agc/output.wav').read_bytes(),'AGC restore differs'
  for stage in ['00_raw_input_avg.wav','04_spatial_fusion.wav','07_transient_xover.wav']:
   assert (d/'pre'/stage).read_bytes()==(d/'post'/stage).read_bytes(),stage
  with wave.open(str(d/'bypass/output.wav')) as f, wave.open(str(d/'bypass/11_nvidia_ode_raw.wav')) as g:

@@ -1,5 +1,7 @@
 # RK3588 实时语音增强
 
+本文对应旧单麦 PCM 实时入口。八麦 H64 默认整链的构建和回放见 [Audio3A](../../src/audio3a/README.md)。
+
 固定配置为 **UL-UNAS → NVIDIA SB 单步 → 实时 v4**。UL-UNAS 运行在 CPU，NVIDIA 原权重运行在 NPU。输入和输出均为 16 kHz、单声道、有符号 16 位小端 PCM。
 
 本文对应 UL-UNAS → NVIDIA → v4 的单声道运行包。当前 Audio3A 八麦主链
