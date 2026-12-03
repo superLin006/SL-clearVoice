@@ -28,6 +28,8 @@ RK3588 会议室语音增强整套链路的研究与交付仓库。
 
 板端调度脚本见 `src/audio3a/scripts/`。构建、回放与计时口径见 [Audio3A](src/audio3a/README.md)。
 
+**仓库里有两套实时入口，NVIDIA 窗口参数不同（overlap 72 ms 与 48 ms），速度和质量不能合并排名。** 详见 [两套入口的 NVIDIA 参数不同](src/audio3a/README.md#两套入口的-nvidia-参数不同)。
+
 ## 目录结构
 
 ```

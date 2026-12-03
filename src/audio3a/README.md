@@ -55,6 +55,26 @@ sh scripts/board/replay_audio3a.sh /absolute/bundle input.raw10ch.wav output.wav
 
 离线输入按 256 样本帧处理；测试集均整帧。现有 DPDF 流程没有单独冲洗/补偿内部延迟，文件尾部需在评测中明确。比较应对齐并裁成相同有效区间，不能把填补的零参与评分。
 
+## 两套入口的 NVIDIA 参数不同
+
+仓库里有两套可用的实时入口，NVIDIA 阶段的窗口参数不一样。它们各自都经过板测，
+但速度和质量不能放在一起排名——比较时必须注明用的是哪一套。
+
+| 入口 | frames | history | overlap | 窗口 | 每块推进 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `scripts/board/run_live_pcm.sh`（T32 档） | 32 | 48 ms | **72 ms** | 248 ms | 128 ms |
+| `scripts/board/run_live_pcm.sh`（T16 档） | 16 | 32 ms | 8 ms | 120 ms | 80 ms |
+| `run_g7`（`balanced`，默认） | 32 | 64 ms | **48 ms** | 248 ms | 136 ms |
+| `run_g7`（`quality`） | 32 | 48 ms | **48 ms** | 248 ms | 152 ms |
+
+`run_g7` 的档位由环境变量 `AUDIO3A_NVIDIA_PROFILE` 选择，默认 `balanced`；
+`quality` 用更短的 history 换更长推进。overlap 两档都是 48 ms。
+
+推进 = (窗口 − history − overlap)，按 16 kHz / hop 128 计算。
+
+历史上 50 步参考、早期 T32 对照用的是 `scripts/board` 那套 72 ms 交叠；H64 整链
+复核用的是 `run_g7` 的 48 ms 交叠。两批数据的延迟和音质基线不同。
+
 ## 回归
 
 本地原生构建可验证线程归属、前级一致、帧数和错误处理：
