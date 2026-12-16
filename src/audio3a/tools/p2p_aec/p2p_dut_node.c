@@ -34,18 +34,13 @@
 #include "sherpa-onnx/c-api/c-api.h"
 #endif
 
-static volatile bool g_running = true;
-static volatile uint32_t g_last_far_timestamp_ms = 0;
+static atomic_bool g_running = true;
+static uint32_t g_last_far_timestamp_ms;
+static pthread_mutex_t g_peer_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void sig_handler(int sig) {
     (void)sig;
     g_running = false;
-}
-
-static uint32_t get_time_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
 }
 
 /* Minimal WAV Header Writer */
@@ -75,6 +70,7 @@ static void write_wav_header(FILE *fp, uint32_t total_samples, uint32_t sample_r
 
 #define FIFO_MAX_FRAMES 128
 #define MAX_MIC_CHANNELS 16
+#define FAR_HANGOVER_FRAMES 15  /* 240 ms when playback is active */
 #define HANGOVER_FRAMES_MAX 75  /* 75 * 16ms = 1200ms continuous speech reading protection */
 
 typedef struct {
@@ -214,6 +210,16 @@ typedef struct {
 } DUTConfig;
 
 static DUTConfig g_cfg;
+
+static bool snapshot_peer(struct sockaddr_in *addr, uint32_t *timestamp) {
+    pthread_mutex_lock(&g_peer_lock);
+    bool known = g_cfg.peer_known;
+    *addr = g_cfg.peer_addr;
+    *timestamp = g_last_far_timestamp_ms;
+    pthread_mutex_unlock(&g_peer_lock);
+    return known;
+}
+
 static FILE *g_spk_pipe = NULL;
 static FILE *g_mic_pipe = NULL;
 
@@ -278,9 +284,20 @@ typedef struct {
     float agc_max_boost_db;
     VadInst *vad;
     VadInst *vad_near;
+    int16_t vad_pending[160];
+    int vad_fill;
+    /* WPE and spatial synthesis each buffer one frame. */
+    struct {
+        int16_t estimate[P2P_FRAME_SAMPLES];
+        int16_t reference[P2P_FRAME_SAMPLES];
+        double mic_energy;
+        int near_votes;
+    } echo_history[2];
     float vad_hpf_x;
     float vad_hpf_y;
     double near_noise_energy;
+    double vad_peak_energy;
+    double mic_power_env;
     LinearAEC aec[MAX_MIC_CHANNELS];
     OnlineWpe wpe;
     SpatialDereverb dereverb;
@@ -597,17 +614,37 @@ static bool resolve_nvidia_bin_path(const char *explicit_path, char *out_path, s
     return false;
 }
 
+/* Offline files retain exactly the input duration. Advance the processor
+ * through zero padding, then discard its startup delay and any excess tail. */
+typedef struct {
+    WavFile *file;
+    uint32_t skip;
+    uint32_t remaining;
+} OfflineSink;
+
+static void write_offline(OfflineSink *sink, const int16_t *pcm, uint32_t count) {
+    uint32_t skip = sink->skip < count ? sink->skip : count;
+    sink->skip -= skip;
+    count -= skip;
+    if (count > sink->remaining) count = sink->remaining;
+    if (count && WavFile_WriteInt16(sink->file, pcm + skip, count) != (int)count) {
+        perror("Offline WAV write");
+        exit(1);
+    }
+    sink->remaining -= count;
+}
+
 typedef struct {
     pid_t pid;
     int to_nv_fd;
     int from_nv_fd;
     pthread_t thread;
-    volatile bool running;
+    atomic_bool running;
     int send_sock;
     FILE *fp_record_clean;
     uint32_t out_seq;
     uint32_t recorded_samples;
-    WavFile *out_wav;
+    OfflineSink *out_wav;
     AdaptiveAGC post_nv_agc;
     int post_nv_hangover;
     DPDFNetANS *post_denoiser;
@@ -655,7 +692,7 @@ typedef enum {
 
 typedef struct {
     bool enabled;
-    WavFile *files[STAGE_COUNT];
+    OfflineSink files[STAGE_COUNT];
 } StageDump;
 
 static StageDump g_stage_dump = {0};
@@ -677,7 +714,7 @@ static const char *kStageFileNames[STAGE_COUNT] = {
     "13_post_nvidia_ans.wav"
 };
 
-static bool stage_dump_open(const char *dir) {
+static bool stage_dump_open(const char *dir, const OfflineSink *output, uint32_t nv_delay) {
     if (!dir || dir[0] == '\0') return false;
     if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
         fprintf(stderr, "[Warning] Failed to create stage dump dir %s: %s\n", dir, strerror(errno));
@@ -686,8 +723,14 @@ static bool stage_dump_open(const char *dir) {
     for (int i = 0; i < STAGE_COUNT; ++i) {
         char path[512];
         snprintf(path, sizeof(path), "%s/%s", dir, kStageFileNames[i]);
-        g_stage_dump.files[i] = WavFile_OpenWrite(path, 1, P2P_SAMPLE_RATE);
-        if (!g_stage_dump.files[i]) {
+        /* 00..10 expose the raw frame cadence for gain diagnostics.
+         * NVIDIA and final dumps are aligned to their respective delays. */
+        uint32_t skip = i == STAGE_11_NVIDIA_ODE_RAW ? nv_delay :
+                        (i >= STAGE_12_FINAL_OUTPUT ? output->skip : 0);
+        g_stage_dump.files[i] = (OfflineSink){
+            WavFile_OpenWrite(path, 1, P2P_SAMPLE_RATE), skip, output->remaining
+        };
+        if (!g_stage_dump.files[i].file) {
             fprintf(stderr, "[Warning] Failed to open stage dump file %s\n", path);
         }
     }
@@ -698,8 +741,8 @@ static bool stage_dump_open(const char *dir) {
 
 static void stage_dump_write(StageIndex idx, const int16_t *pcm, int samples) {
     if (!g_stage_dump.enabled || idx < 0 || idx >= STAGE_COUNT) return;
-    if (g_stage_dump.files[idx]) {
-        WavFile_WriteInt16(g_stage_dump.files[idx], pcm, samples);
+    if (g_stage_dump.files[idx].file) {
+        write_offline(&g_stage_dump.files[idx], pcm, samples);
     }
 }
 
@@ -717,9 +760,9 @@ static void stage_dump_write_ch_avg(StageIndex idx, int16_t ch[MAX_MIC_CHANNELS]
 static void stage_dump_close(void) {
     if (!g_stage_dump.enabled) return;
     for (int i = 0; i < STAGE_COUNT; ++i) {
-        if (g_stage_dump.files[i]) {
-            WavFile_Close(g_stage_dump.files[i]);
-            g_stage_dump.files[i] = NULL;
+        if (g_stage_dump.files[i].file) {
+            WavFile_Close(g_stage_dump.files[i].file);
+            g_stage_dump.files[i].file = NULL;
         }
     }
     g_stage_dump.enabled = false;
@@ -751,8 +794,11 @@ static void process_nvidia_output(NvidiaBridge *b,int16_t *pcm,int count) {
         stage_dump_write(STAGE_13_POST_NV_ANS,pcm,count);
     }
     if(!g_cfg.bypass_post_nvidia_agc) apply_nvidia_post_leveling(b,pcm,count);
-    if(b->input_clock_ms>0) {
-        double lag=monotonic_ms()-b->input_clock_ms-b->output_samples/16.0;
+    /* Measure availability relative to the first saved sample in the block. */
+    if (b->input_clock_ms > 0 && b->out_wav && b->out_wav->remaining &&
+        b->out_wav->skip < (uint32_t)count) {
+        double lag = monotonic_ms() - b->input_clock_ms -
+                     b->out_wav->file->total_samples_per_channel / 16.0;
         b->lag_ms[b->lag_count%65536]=lag;
         b->lag_count++;
         if(lag>b->max_lag_ms) b->max_lag_ms=lag;
@@ -778,6 +824,21 @@ static void init_mic_gains(float gain_tbl[MAX_MIC_CHANNELS], int num_mics,
     }
 }
 
+/* The capture and worker threads can be many frames apart. Mark the
+ * trigger by its input sample index, so all live dumps use the same window.
+ * The trigger is always on a packet boundary. Keep processing after the end. */
+static atomic_uint_fast64_t record_start = UINT64_MAX;
+static uint32_t record_length;
+
+static uint32_t recording_count(uint64_t pos) {
+    uint64_t start = atomic_load(&record_start);
+    if (pos < start) return 0;
+    if (!record_length) return P2P_FRAME_SAMPLES;
+    if (pos - start >= record_length) return 0;
+    uint32_t left = record_length - (uint32_t)(pos - start);
+    return left < P2P_FRAME_SAMPLES ? left : P2P_FRAME_SAMPLES;
+}
+
 static void* nvidia_online_reader_thread(void *arg) {
     NvidiaBridge *b = (NvidiaBridge*)arg;
     int16_t frame[P2P_FRAME_SAMPLES];
@@ -786,11 +847,17 @@ static void* nvidia_online_reader_thread(void *arg) {
     return_pkt.magic = P2P_MAGIC;
     return_pkt.samples = P2P_FRAME_SAMPLES;
 
+    /* The H64 worker emits 2176 samples at once (8 or 9 packets).
+     * Pace only the live return stream, on the reader thread. Use absolute
+     * deadlines to avoid accumulating scheduler jitter. */
+    const double period = 1000.0 * P2P_FRAME_SAMPLES / P2P_SAMPLE_RATE;
+    double next_send = 0.0;
     while (b->running) {
         size_t needed = sizeof(frame);
         uint8_t *ptr = (uint8_t*)frame;
         while (needed > 0 && b->running) {
             ssize_t r = read(b->from_nv_fd, ptr, needed);
+            if (r < 0 && errno == EINTR) continue;
             if (r <= 0) {
                 b->running = false;
                 break;
@@ -803,22 +870,35 @@ static void* nvidia_online_reader_thread(void *arg) {
         process_nvidia_output(b, frame, P2P_FRAME_SAMPLES);
 
         if (b->fp_record_clean) {
-            fwrite(frame, sizeof(int16_t), P2P_FRAME_SAMPLES, b->fp_record_clean);
-            b->recorded_samples += P2P_FRAME_SAMPLES;
+            uint32_t count = recording_count(b->output_samples - P2P_FRAME_SAMPLES);
+            if (count) {
+                if (fwrite(frame, sizeof(int16_t), count, b->fp_record_clean) != count) {
+                    perror("Clean recording");
+                    exit(1);
+                }
+                b->recorded_samples += count;
+            }
         }
 
-        if (g_cfg.peer_known && b->send_sock >= 0) {
+        struct sockaddr_in peer;
+        uint32_t timestamp;
+        if (b->send_sock >= 0 && snapshot_peer(&peer, &timestamp)) {
+            return_pkt.timestamp_ms = timestamp;
+            double now = monotonic_ms();
+            if (next_send < now - period / 2) next_send = now;
+            if (next_send > now) pace_to(next_send);
+            next_send += period;
             return_pkt.seq = ++b->out_seq;
-            return_pkt.timestamp_ms = g_last_far_timestamp_ms;
             return_pkt.flags = g_cfg.enable_aec ? 1 : 0;
             memcpy(return_pkt.pcm, frame, sizeof(frame));
 
             sendto(b->send_sock, &return_pkt, sizeof(return_pkt), 0,
-                   (struct sockaddr*)&g_cfg.peer_addr, sizeof(g_cfg.peer_addr));
+                   (struct sockaddr*)&peer, sizeof(peer));
 
             if (b->out_seq % 50 == 0) {
+                char ip[INET_ADDRSTRLEN];
                 printf("[DUT-Nvidia Stats] P2P Frame:%-5u | Sent to %s:%d\n",
-                       b->out_seq, g_cfg.peer_ip, g_cfg.send_port);
+                       b->out_seq, inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip)), g_cfg.send_port);
                 fflush(stdout);
             }
         }
@@ -827,46 +907,39 @@ static void* nvidia_online_reader_thread(void *arg) {
 }
 
 static void* nvidia_offline_reader_thread(void *arg) {
-    NvidiaBridge *b = (NvidiaBridge*)arg;
+    NvidiaBridge *b = arg;
     int16_t frame[P2P_FRAME_SAMPLES];
-
-    while (1) {
-        size_t needed = sizeof(frame);
-        uint8_t *ptr = (uint8_t*)frame;
-        while (needed > 0) {
-            ssize_t r = read(b->from_nv_fd, ptr, needed);
-            if (r <= 0) break;
-            ptr += r;
-            needed -= (size_t)r;
+    for (;;) {
+        size_t used = 0;
+        while (used < sizeof(frame)) {
+            ssize_t n = read(b->from_nv_fd, (uint8_t *)frame + used, sizeof(frame) - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) { perror("NVIDIA read"); exit(1); }
+            if (!n) break;
+            used += (size_t)n;
         }
-        if (needed > 0) {
-            size_t valid_bytes = sizeof(frame) - needed;
-            int valid_samples = (int)(valid_bytes / sizeof(int16_t));
-            if (valid_samples > 0) {
-                stage_dump_write(STAGE_11_NVIDIA_ODE_RAW, frame, valid_samples);
-                process_nvidia_output(b, frame, valid_samples);
-                stage_dump_write(STAGE_12_FINAL_OUTPUT, frame, valid_samples);
-                if (b->out_wav) {
-                    WavFile_WriteInt16(b->out_wav, frame, valid_samples);
-                    b->recorded_samples += (uint32_t)valid_samples;
-                }
-            }
-            break;
-        }
-        stage_dump_write(STAGE_11_NVIDIA_ODE_RAW, frame, P2P_FRAME_SAMPLES);
-        process_nvidia_output(b, frame, P2P_FRAME_SAMPLES);
-        stage_dump_write(STAGE_12_FINAL_OUTPUT, frame, P2P_FRAME_SAMPLES);
-        if (b->out_wav) {
-            WavFile_WriteInt16(b->out_wav, frame, P2P_FRAME_SAMPLES);
-            b->recorded_samples += P2P_FRAME_SAMPLES;
-        }
+        if (!used) break;
+        if (used % sizeof(int16_t)) { fprintf(stderr, "Incomplete PCM sample\n"); exit(1); }
+        int count = (int)(used / sizeof(int16_t));
+        stage_dump_write(STAGE_11_NVIDIA_ODE_RAW, frame, count);
+        process_nvidia_output(b, frame, count);
+        stage_dump_write(STAGE_12_FINAL_OUTPUT, frame, count);
+        write_offline(b->out_wav, frame, count);
+        if (used < sizeof(frame)) break;
     }
     return NULL;
 }
 
+static void write_nvidia_frame(NvidiaBridge *b, const int16_t *pcm) {
+    /* A blocking pipe write of one 512-byte frame is atomic. */
+    ssize_t n;
+    do { n = write(b->to_nv_fd, pcm, P2P_PAYLOAD_BYTES); } while (n < 0 && errno == EINTR);
+    if (n != P2P_PAYLOAD_BYTES) { fprintf(stderr, "NVIDIA input pipe failed\n"); exit(1); }
+}
+
 static bool nvidia_bridge_start(NvidiaBridge *b, const char *model_path, const char *bin_path,
                                 int core_mask, float dry_gain, bool is_offline,
-                                int send_sock, FILE *fp_record_clean, WavFile *out_wav, DPDFNetANS *post_denoiser) {
+                                int send_sock, FILE *fp_record_clean, OfflineSink *out_wav, DPDFNetANS *post_denoiser) {
     memset(b, 0, sizeof(*b));
     b->send_sock = send_sock;
     b->fp_record_clean = fp_record_clean;
@@ -898,6 +971,7 @@ static bool nvidia_bridge_start(NvidiaBridge *b, const char *model_path, const c
     nv_agc_cfg.expand_max_cut_db = 18.0f;
     AdaptiveAGC_Init(&b->post_nv_agc, &nv_agc_cfg, P2P_SAMPLE_RATE);
     b->post_nv_agc.current_gain = kNvidiaPostInitGainLinear;
+    b->post_nv_agc.applied_gain = kNvidiaPostInitGainLinear;
     b->post_nv_agc.smoothed_rms = nv_agc_cfg.target_level_rms / kNvidiaPostInitGainLinear;
 
     int pipe_to[2], pipe_from[2];
@@ -945,10 +1019,14 @@ static bool nvidia_bridge_start(NvidiaBridge *b, const char *model_path, const c
     b->from_nv_fd = pipe_from[0];
     b->running = true;
 
-    if (is_offline) {
-        pthread_create(&b->thread, NULL, nvidia_offline_reader_thread, b);
-    } else {
-        pthread_create(&b->thread, NULL, nvidia_online_reader_thread, b);
+    int err = pthread_create(&b->thread, NULL,
+                             is_offline ? nvidia_offline_reader_thread : nvidia_online_reader_thread, b);
+    if (err) {
+        fprintf(stderr, "Cannot start NVIDIA reader: %s\n", strerror(err));
+        close(b->to_nv_fd);
+        close(b->from_nv_fd);
+        waitpid(b->pid, NULL, 0);
+        return false;
     }
     printf("[DUT-Main] Nvidia ODE Neural Dereverb Active (T%d, overlap=%dms, history=%dms, stride=%dms): bin=%s model=%s (core_mask=%d, dry_gain=%.3f)\n",
            g_cfg.nvidia_frames, g_cfg.nvidia_overlap_ms, g_cfg.nvidia_history_ms,
@@ -984,7 +1062,7 @@ static void nvidia_bridge_stop(NvidiaBridge *b) {
         size_t n=b->lag_count<65536?b->lag_count:65536;
         qsort(b->lag_ms,n,sizeof(double),cmp_lag);
         fprintf(stderr,"{\"output_samples\":%llu,\"availability_p95_ms\":%.3f,\"availability_max_ms\":%.3f,\"order\":\"%s\"}\n",
-            (unsigned long long)b->output_samples,b->lag_ms[(size_t)(.95*(n-1))],b->max_lag_ms,
+            (unsigned long long)b->out_wav->file->total_samples_per_channel,b->lag_ms[(size_t)(.95*(n-1))],b->max_lag_ms,
             b->post_denoiser?"nvidia-dpdf":"dpdf-nvidia");
     }
     b->running = false;
@@ -1019,7 +1097,7 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
     st->agc_target_db = agc_target_db;
     st->agc_max_boost_db = agc_max_boost_db;
     st->smooth_gate = 0.05f;
-    st->near_noise_energy = 1.0e-6;
+    st->near_noise_energy = 1.0e-8;
 
     /* 0. Array Input High-Pass Filter (cuts 50Hz hum & structural vibration on mics & reference) */
     st->enable_input_hpf = enable_input_hpf && (hpf_cutoff_hz > 10.0f);
@@ -1034,13 +1112,13 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
         printf("[DUT-Main] Array Input HPF: [DISABLED]\n");
     }
 
-    /* 1. WebRTC VAD: Mode 3 for active-echo DT guard, Mode 2 for quiet pure-near-end speech */
+    /* 1. WebRTC VAD: Mode 3 for active-echo DT guard, Mode 1 for quiet pure-near-end speech */
     st->vad = WebRtcVad_Create();
     if (!st->vad || WebRtcVad_Init(st->vad) != 0 || WebRtcVad_set_mode(st->vad, 3) != 0) {
         fprintf(stderr, "[Warning] WebRTC VAD init failed\n");
     }
     st->vad_near = WebRtcVad_Create();
-    if (!st->vad_near || WebRtcVad_Init(st->vad_near) != 0 || WebRtcVad_set_mode(st->vad_near, 2) != 0) {
+    if (!st->vad_near || WebRtcVad_Init(st->vad_near) != 0 || WebRtcVad_set_mode(st->vad_near, 1) != 0) {
         fprintf(stderr, "[Warning] WebRTC near-end VAD init failed\n");
     }
 
@@ -1161,7 +1239,7 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
     agc_cfg.target_level_rms = has_post_ans ? 0.0891f : powf(10.0f, st->agc_target_db / 20.0f);
     agc_cfg.max_gain_db = has_post_ans ? fminf(18.0f, st->agc_max_boost_db) : st->agc_max_boost_db;
     agc_cfg.min_gain_db = -12.0f;
-    agc_cfg.noise_gate_threshold = 0.0005f; /* -66 dBFS: catches 5m PDM speech pre-ANS */
+    agc_cfg.noise_gate_threshold = 0.00008f; /* ~-82 dBFS for low-level voiced frames */
     agc_cfg.attack_time_ms = 10.0f;
     agc_cfg.release_time_ms = 220.0f;
     agc_cfg.silence_standby_gain = has_post_ans ? 2.5f : 1.0f; /* +8 dB far-field readiness pre-ANS only */
@@ -1178,7 +1256,7 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
     post_agc_cfg.target_level_rms = powf(10.0f, st->agc_target_db / 20.0f);
     post_agc_cfg.max_gain_db = has_post_ans ? fmaxf(0.0f, st->agc_max_boost_db - 18.0f) : 0.0f;
     post_agc_cfg.min_gain_db = -12.0f;
-    post_agc_cfg.noise_gate_threshold = 0.003f; /* -50.5 dBFS post-ANS: retains quiet far-field syllables */
+    post_agc_cfg.noise_gate_threshold = 0.0003f; /* ~-70 dBFS after denoising */
     post_agc_cfg.attack_time_ms = 10.0f;
     post_agc_cfg.release_time_ms = 280.0f;
     post_agc_cfg.silence_standby_gain = 1.0f; /* Keep post-ANS silence floor deep black (<-85 dBFS) */
@@ -1275,6 +1353,26 @@ static void dut_dsp_destroy(DUTDspState *st) {
     }
 }
 
+/* Both stateful detectors must consume each 10 ms block once, even when
+ * an earlier block in this 16 ms call already contained speech. */
+static void detect_speech(DUTDspState *st, const int16_t *pcm, bool *active, bool *near) {
+    *active = *near = false;
+    for (int i = 0; i < P2P_FRAME_SAMPLES; ++i) {
+        st->vad_pending[st->vad_fill++] = pcm[i];
+        if (st->vad_fill == 160) {
+            if (st->vad && WebRtcVad_Process(st->vad, P2P_SAMPLE_RATE, st->vad_pending, 160) == 1)
+                *active = true;
+            if (st->vad_near && WebRtcVad_Process(st->vad_near, P2P_SAMPLE_RATE, st->vad_pending, 160) == 1)
+                *near = true;
+            st->vad_fill = 0;
+        }
+    }
+}
+
+static int spatial_delay_frames(const DUTDspState *st) {
+    return (int)st->enable_wpe + (st->enable_dereverb && st->selected_mic_idx < 0);
+}
+
 static void dut_dsp_process_frame(DUTDspState *st,
                                   int16_t mic_ch[MAX_MIC_CHANNELS][P2P_FRAME_SAMPLES],
                                   const int16_t ref_signal[P2P_FRAME_SAMPLES],
@@ -1286,7 +1384,6 @@ static void dut_dsp_process_frame(DUTDspState *st,
     int16_t echo_est_fused[P2P_FRAME_SAMPLES];
 
     delay_line_step(&g_ref_delay_line, ref_signal, ref_delayed, g_cfg.delay_frames);
-    bool has_ref = (g_ref_delay_line.total_pushed > g_cfg.delay_frames);
     st->e_ref_sum = 0.0;
 
     /* 0. Array Input High-Pass Filtering (removes 50Hz electrical hum & mechanical vibration) */
@@ -1307,9 +1404,14 @@ static void dut_dsp_process_frame(DUTDspState *st,
         }
     }
 
-    if (st->enable_aec && has_ref) {
+    if (st->enable_aec) {
         /* 1. Multi-AEC: independently cancel echo on each mic to preserve phase */
         for (int m = 0; m < st->num_mics; ++m) {
+            /* During startup the adaptive path is still the output. Reduce
+             * its learning rate if speech is detected on top of playback. */
+            bool early_overlap = st->aec[m].convergence_frames < AEC_CONVERGENCE_FRAMES &&
+                                 st->ref_energy_env >= 0.02 && st->hangover_counter > 0;
+            st->aec[m].config.step_size = early_overlap ? 0.035f : 0.25f;
             LinearAEC_ProcessInt16(&st->aec[m], mic_ch[m], ref_delayed, aec_error_ch[m], echo_est_ch[m]);
         }
         stage_dump_write_ch_avg(STAGE_02_LINEAR_AEC, aec_error_ch, st->num_mics);
@@ -1373,7 +1475,30 @@ static void dut_dsp_process_frame(DUTDspState *st,
             }
         }
 
-        /* 3. Double-talk Detection across all mics */
+        /* Compare the residual with the acoustic echo at the microphones,
+         * not with the (potentially much louder) digital playback reference. */
+        int near_votes = 0;
+        for (int m = 0; m < st->num_mics; ++m) {
+            const LinearAEC *aec = &st->aec[m];
+            if (aec->fg_valid && aec->error_energy > 0.25f * aec->near_energy)
+                ++near_votes;
+        }
+        int delay = spatial_delay_frames(st);
+        for (int k = 0; k < delay; ++k) {
+            int16_t prev[P2P_FRAME_SAMPLES];
+            memcpy(prev, st->echo_history[k].estimate, sizeof(prev));
+            memcpy(st->echo_history[k].estimate, echo_est_fused, sizeof(prev));
+            memcpy(echo_est_fused, prev, sizeof(prev));
+            memcpy(prev, st->echo_history[k].reference, sizeof(prev));
+            memcpy(st->echo_history[k].reference, ref_delayed, sizeof(prev));
+            memcpy(ref_delayed, prev, sizeof(prev));
+            double energy = st->echo_history[k].mic_energy;
+            st->echo_history[k].mic_energy = mic_fused_energy;
+            mic_fused_energy = energy;
+            int votes = st->echo_history[k].near_votes;
+            st->echo_history[k].near_votes = near_votes;
+            near_votes = votes;
+        }
         for (int i = 0; i < P2P_FRAME_SAMPLES; ++i) {
             float r = ref_delayed[i] / 32768.0f;
             st->e_ref_sum += r * r;
@@ -1401,30 +1526,18 @@ static void dut_dsp_process_frame(DUTDspState *st,
         err_fused_energy /= (double)P2P_FRAME_SAMPLES;
         err_hpf_energy /= (double)P2P_FRAME_SAMPLES;
 
-        float fused_erle = 10.0f * log10f(((float)mic_fused_energy + 1e-9f) /
-                                          ((float)(err_fused_energy * P2P_FRAME_SAMPLES) + 1e-9f));
-        float ratio = (float)(mic_fused_energy / (st->e_ref_sum + 1e-9));
-
-        int is_vad_active = (st->vad && WebRtcVad_Process(st->vad, 16000, vad_hpf, 160) == 1) ? 1 : 0;
-        if (!is_vad_active && st->vad) {
-            if (WebRtcVad_Process(st->vad, 16000, &vad_hpf[96], 160) == 1) {
-                is_vad_active = 1;
-            }
-        }
-        int is_vad_near = (st->vad_near && WebRtcVad_Process(st->vad_near, 16000, vad_hpf, 160) == 1) ? 1 : 0;
-        if (!is_vad_near && st->vad_near) {
-            if (WebRtcVad_Process(st->vad_near, 16000, &vad_hpf[96], 160) == 1) {
-                is_vad_near = 1;
-            }
-        }
-
-        int dt_mic_count = 0;
-        for (int m = 0; m < st->num_mics; ++m) {
-            if (LinearAEC_IsDoubleTalk(&st->aec[m])) dt_mic_count++;
-        }
-
+        bool was_far_active = st->ref_energy_env >= 0.02;
         st->ref_energy_env = fmax(st->e_ref_sum, st->ref_energy_env * 0.85);
-        float env_ratio = (float)(mic_fused_energy / (st->ref_energy_env + 1e-9));
+        /* Boost only the classifier input. A decaying peak preserves the
+         * level of gaps relative to voiced frames. Energy tests stay unscaled. */
+        st->vad_peak_energy = fmax(err_hpf_energy, st->vad_peak_energy * 0.98);
+        if (st->ref_energy_env < 0.02 && st->vad_peak_energy < 4.0e-4) {
+            float scale = fminf(128.0f, 0.02f / sqrtf((float)st->vad_peak_energy + 1e-12f));
+            for (int i = 0; i < P2P_FRAME_SAMPLES; ++i)
+                vad_hpf[i] = (int16_t)(vad_hpf[i] * scale);
+        }
+        bool is_vad_active, is_vad_near;
+        detect_speech(st, vad_hpf, &is_vad_active, &is_vad_near);
 
         if (st->ref_energy_env < 0.02) {
             if (st->frame_idx < 25) {
@@ -1440,39 +1553,26 @@ static void dut_dsp_process_frame(DUTDspState *st,
             }
         }
 
-        int dt_req = (st->num_mics >= 8) ? 2 : 1;
-        bool is_dt_onset = false;
-        if (st->ref_energy_env < 0.02) {
-            /* Pure near-end (no active far-end nor recent reverb tail): HPF-cleaned SNR + Mode 2 VAD */
-            double onset_energy = fmax(8.0e-7, st->near_noise_energy * 2.0);
-            if (st->frame_idx >= 15 && is_vad_near && err_hpf_energy > onset_energy) {
-                st->dt_onset_streak++;
-            } else {
-                st->dt_onset_streak = 0;
-            }
-            if (st->dt_onset_streak >= 2) {
-                is_dt_onset = true;
-            }
+        /* An echo tail can momentarily exceed the current microphone level.
+         * Compare against a decaying peak instead of just that quiet frame. */
+        st->mic_power_env = fmax(mic_fused_energy, 0.8 * st->mic_power_env);
+        bool far_active = st->ref_energy_env >= 0.02;
+        if (was_far_active != far_active) st->dt_onset_streak = 0;
+        bool candidate;
+        if (!far_active) {
+            double onset_energy = fmax(2.0e-9, st->near_noise_energy * 2.0);
+            candidate = is_vad_near && err_hpf_energy > onset_energy;
         } else {
-            bool raw_dt = false;
-            if (st->e_ref_sum < 0.02) {
-                /* Far-end paused within decaying echo envelope window */
-                raw_dt = (is_vad_active && err_fused_energy > 1.2e-3 && env_ratio > 0.18f);
-            } else {
-                /* Active far-end double-talk */
-                raw_dt = (is_vad_active && fused_erle < 4.0f && err_fused_energy > 1.2e-3 &&
-                          env_ratio > 0.15f &&
-                          ((dt_mic_count >= dt_req && ratio > 0.18f) || (ratio > 0.55f && dt_mic_count >= 1)));
-            }
-            if (raw_dt) {
-                st->dt_onset_streak++;
-            } else {
-                st->dt_onset_streak = 0;
-            }
-            if (st->dt_onset_streak >= 2) {
-                is_dt_onset = true;
-            }
+            /* Require support from multiple converged cancellers and the
+             * fused residual. Avoid opening on a loud, well-cancelled echo. */
+            int quorum = (st->num_mics + 1) / 2;
+            candidate = (is_vad_active || is_vad_near) && near_votes >= quorum &&
+                        err_hpf_energy > fmax(1.6e-5, 2.0 * st->near_noise_energy) &&
+                        err_fused_energy * P2P_FRAME_SAMPLES > 0.12 * st->mic_power_env;
         }
+        if (!candidate) st->dt_onset_streak = 0;
+        else if (st->dt_onset_streak < 3) ++st->dt_onset_streak;
+        bool is_dt_onset = st->dt_onset_streak >= (far_active ? 3 : 2);
 
         /* VAD/DTD onset guard for high-crest impulses (leave spectrum intact for post-AGC crossover) */
         float pk_fused = 0.0f;
@@ -1486,30 +1586,23 @@ static void dut_dsp_process_frame(DUTDspState *st,
             printf("[Transient-Pre] t=%.2fs cr=%.2f pk=%.3f\n", st->frame_idx * 0.016f, cr_fused, pk_fused);
         }
 
+        /* Do not carry the 1.2 s near-only hold into a far-end turn. */
+        if (far_active && st->hangover_counter > FAR_HANGOVER_FRAMES)
+            st->hangover_counter = FAR_HANGOVER_FRAMES;
         if (is_dt_onset && !is_transient_hit) {
-            st->hangover_counter = HANGOVER_FRAMES_MAX;
+            st->hangover_counter = far_active ? FAR_HANGOVER_FRAMES : HANGOVER_FRAMES_MAX;
         } else if (st->hangover_counter > 0) {
-            bool continue_speech = false;
-            if (st->ref_energy_env < 0.02) {
-                double cont_energy = fmax(5.0e-7, st->near_noise_energy * 1.5);
-                if (is_vad_near && !is_transient_hit && err_hpf_energy > cont_energy) continue_speech = true;
-            } else {
-                bool aec_or_pause = (st->e_ref_sum < 0.02) ||
-                                    (fused_erle < 4.0f && (dt_mic_count >= dt_req || ratio > 0.28f));
-                if (is_vad_active && !is_transient_hit && env_ratio > 0.15f && err_fused_energy > 4.0e-4 && aec_or_pause) {
-                    continue_speech = true;
-                }
-            }
-            if (continue_speech) {
+            if (!far_active && is_vad_near && !is_transient_hit &&
+                err_hpf_energy > fmax(5.0e-9, st->near_noise_energy * 1.5))
                 st->hangover_counter = HANGOVER_FRAMES_MAX;
-            } else {
+            else
                 st->hangover_counter--;
-            }
         }
 
         /* 4. Neural RES (+ RNNoise fallback only if GTCRN inactive) */
         stage_dump_write(STAGE_04_SPATIAL_FUSION, aec_error_fused, P2P_FRAME_SAMPLES);
         NeuralRESANS_SetVAD(&st->neural_engine, (st->hangover_counter > 0) ? 1 : 0);
+        st->neural_engine.config.res_aggressiveness = (far_active && st->hangover_counter > 0) ? 0.16f : 1.25f;
         NeuralRESANS_ProcessInt16(&st->neural_engine, aec_error_fused, echo_est_fused, ref_delayed, clean_out);
         stage_dump_write(STAGE_05_NEURAL_RES, clean_out, P2P_FRAME_SAMPLES);
     } else {
@@ -1549,7 +1642,9 @@ static void dut_dsp_process_frame(DUTDspState *st,
             }
         }
         stage_dump_write(STAGE_04_SPATIAL_FUSION, aec_error_fused, P2P_FRAME_SAMPLES);
-        if (st->vad && WebRtcVad_Process(st->vad, 16000, aec_error_fused, 160) == 1) {
+        bool active, near;
+        detect_speech(st, aec_error_fused, &active, &near);
+        if (active) {
             st->hangover_counter = HANGOVER_FRAMES_MAX;
         } else if (st->hangover_counter > 0) {
             st->hangover_counter--;
@@ -1561,7 +1656,8 @@ static void dut_dsp_process_frame(DUTDspState *st,
 
     /* 5. Stage-1 Adaptive AGC (Conditions speech into DFNet3/DPDFNet/GTCRN; caps Double-Talk pumping) */
     bool has_post_ans = (st->use_dfnet3 || st->use_dpdfnet || st->gtcrn != NULL);
-    float pre_max_boost = (st->ref_energy_env >= 0.02)
+    bool suppress_echo = st->ref_energy_env >= 0.02 && !st->hangover_counter;
+    float pre_max_boost = suppress_echo
                               ? (has_post_ans ? 4.0f : 8.0f)
                               : (has_post_ans ? fminf(18.0f, st->agc_max_boost_db) : st->agc_max_boost_db);
     st->agc.max_gain_linear = powf(10.0f, pre_max_boost / 20.0f);
@@ -1611,7 +1707,7 @@ static void dut_dsp_process_frame(DUTDspState *st,
 
     /* 6b. Stage-2 Post-ANS Broadcast AGC (runs on denoised speech -> levels 1m~5m accurately) */
     if (has_post_ans) {
-        float post_max_boost = (st->ref_energy_env >= 0.02)
+        float post_max_boost = suppress_echo
                                    ? 5.0f
                                    : fmaxf(0.0f, st->agc_max_boost_db - 18.0f);
         st->post_agc.max_gain_linear = powf(10.0f, post_max_boost / 20.0f);
@@ -1627,9 +1723,12 @@ static void dut_dsp_process_frame(DUTDspState *st,
     float idle_gate = (st->ref_energy_env < 0.02) ? near_idle_gate : 0.01f;
     float target_gate = (st->hangover_counter > 0) ? 1.0f : idle_gate;
     float alpha = (target_gate > st->smooth_gate) ? 0.35f : 0.03f;
+    float start_gate = st->smooth_gate;
     st->smooth_gate = (1.0f - alpha) * st->smooth_gate + alpha * target_gate;
+    float gate_step = (st->smooth_gate - start_gate) / (P2P_FRAME_SAMPLES - 1);
     for (int i = 0; i < P2P_FRAME_SAMPLES; ++i) {
-        clean_out[i] = (int16_t)(clean_out[i] * st->smooth_gate);
+        float gate = i == P2P_FRAME_SAMPLES - 1 ? st->smooth_gate : start_gate + i * gate_step;
+        clean_out[i] = (int16_t)(clean_out[i] * gate);
     }
     stage_dump_write(STAGE_10_SMOOTH_GATE, clean_out, P2P_FRAME_SAMPLES);
     st->frame_idx++;
@@ -1667,11 +1766,12 @@ static void* spk_thread_func(void *arg) {
     while (g_running) {
         struct sockaddr_in from_addr;
         socklen_t from_len = sizeof(from_addr);
-        ssize_t n = recvfrom(sock, &pkt, sizeof(pkt), 0, (struct sockaddr*)&from_addr, &from_len);
+        ssize_t n = recvfrom(sock, &pkt, sizeof(pkt), MSG_TRUNC, (struct sockaddr*)&from_addr, &from_len);
         if (n <= 0) continue;
 
-        if (pkt.magic != P2P_MAGIC) continue;
+        if (n != sizeof(pkt) || pkt.magic != P2P_MAGIC || pkt.samples != P2P_FRAME_SAMPLES) continue;
 
+        pthread_mutex_lock(&g_peer_lock);
         g_last_far_timestamp_ms = pkt.timestamp_ms;
 
         if (!g_cfg.peer_known || from_addr.sin_addr.s_addr != g_cfg.peer_addr.sin_addr.s_addr) {
@@ -1682,6 +1782,7 @@ static void* spk_thread_func(void *arg) {
             printf("[DUT-Spk] Connected to Far-End Peer: %s:%d\n", g_cfg.peer_ip, g_cfg.send_port);
         }
 
+        pthread_mutex_unlock(&g_peer_lock);
         net_fifo_push(&g_net_fifo, pkt.pcm);
     }
 
@@ -1701,6 +1802,17 @@ static bool parse_nonnegative_int(const char *text, int *value) {
     long parsed = strtol(text, &end, 10);
     if (errno || end == text || *end || parsed < 0 || parsed > INT_MAX) return false;
     *value = (int)parsed;
+    return true;
+}
+
+/* A PCM16 input multiplied by this gain must fit the int32 clamp. */
+static bool parse_gain(const char *text, float *gain) {
+    char *end;
+    errno = 0;
+    float parsed = strtof(text, &end);
+    if (errno || end == text || *end || !isfinite(parsed) || parsed < 0 || parsed > 65535)
+        return false;
+    *gain = parsed;
     return true;
 }
 
@@ -1742,8 +1854,8 @@ int main(int argc, char **argv) {
     g_cfg.nvidia_overlap_ms = -1;
     g_cfg.nvidia_dry_gain = 0.0f;
 
-    float custom_gains[MAX_MIC_CHANNELS];
-    bool has_custom_gains = false;
+    float custom_gains[MAX_MIC_CHANNELS] = {0};
+    int custom_gain_count = 0;
     bool explicit_gain_override = false;
     bool explicit_nvidia_post_agc = false;
     int selected_mic_idx = -1; /* -1: all mics array fusion; >=0: test specific single mic */
@@ -1790,7 +1902,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--ref-channel") == 0 && i + 1 < argc) {
             g_cfg.ref_channel = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--mic-pregain") == 0 && i + 1 < argc) {
-            g_cfg.mic_pregain = (float)atof(argv[++i]);
+            if (!parse_gain(argv[++i], &g_cfg.mic_pregain)) {
+                fprintf(stderr, "Invalid microphone gain\n");
+                return 2;
+            }
             g_cfg.use_calib_table = false;
             explicit_gain_override = true;
         } else if (strcmp(argv[i], "--calib-table") == 0) {
@@ -1807,14 +1922,19 @@ int main(int argc, char **argv) {
             g_cfg.hpf_cutoff_hz = 0.0f;
         } else if (strcmp(argv[i], "--mic-gains") == 0 && i + 1 < argc) {
             char *gstr = strdup(argv[++i]);
-            char *token = strtok(gstr, ",");
-            int c = 0;
-            while (token && c < MAX_MIC_CHANNELS) {
-                custom_gains[c++] = (float)atof(token);
-                token = strtok(NULL, ",");
+            if (!gstr) return 1;
+            char *cursor = gstr, *token;
+            custom_gain_count = 0;
+            while ((token = strsep(&cursor, ",")) != NULL) {
+                if (custom_gain_count == MAX_MIC_CHANNELS ||
+                    !parse_gain(token, &custom_gains[custom_gain_count])) {
+                    free(gstr);
+                    fprintf(stderr, "Invalid microphone gain list\n");
+                    return 2;
+                }
+                ++custom_gain_count;
             }
             free(gstr);
-            has_custom_gains = (c > 0);
             explicit_gain_override = true;
         } else if (strcmp(argv[i], "--select-mic") == 0 && i + 1 < argc) {
             const char *v = argv[++i];
@@ -1822,7 +1942,10 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--spk-device") == 0 && i + 1 < argc) {
             strncpy(g_cfg.spk_device, argv[++i], sizeof(g_cfg.spk_device) - 1);
         } else if (strcmp(argv[i], "--record-sec") == 0 && i + 1 < argc) {
-            record_sec = atoi(argv[++i]);
+            if (!parse_nonnegative_int(argv[++i], &record_sec)) {
+                fprintf(stderr, "Invalid recording duration\n");
+                return 2;
+            }
         } else if (strcmp(argv[i], "--record-exit") == 0) {
             record_exit = true;
         } else if (strcmp(argv[i], "--ans") == 0 && i + 1 < argc) {
@@ -1955,8 +2078,21 @@ int main(int argc, char **argv) {
     int num_mics = (g_cfg.mic_channels == 10) ? 8 :
                    ((g_cfg.mic_channels == 6) ? 4 :
                    (g_cfg.ref_channel >= 0 ? g_cfg.ref_channel : g_cfg.mic_channels));
-    if (num_mics < 1) num_mics = 1;
-    if (num_mics > MAX_MIC_CHANNELS) num_mics = MAX_MIC_CHANNELS;
+    bool has_custom_gains = custom_gain_count > 0;
+    if (has_custom_gains && custom_gain_count != num_mics) {
+        fprintf(stderr, "Expected one gain per microphone (%d values)\n", num_mics);
+        return 2;
+    }
+    if ((uint64_t)record_sec * P2P_SAMPLE_RATE > UINT32_MAX) {
+        fprintf(stderr, "Invalid recording duration\n");
+        return 2;
+    }
+    if (num_mics < 1 || num_mics > g_cfg.mic_channels || g_cfg.mic_channels > MAX_MIC_CHANNELS ||
+        ((g_cfg.enable_wpe || g_cfg.enable_dereverb) && num_mics > ONLINE_WPE_MAX_MICS) ||
+        g_cfg.delay_frames < 0 || g_cfg.delay_frames >= FIFO_MAX_FRAMES) {
+        fprintf(stderr, "Invalid microphone layout or reference delay\n");
+        return 2;
+    }
 
     printf("==============================================================\n");
     printf("  P2P AI Echo Cancellation DUT Node (RK3588 %d-Mic Array)\n", num_mics);
@@ -1999,7 +2135,6 @@ int main(int argc, char **argv) {
     if(g_cfg.offline_pace && !g_cfg.offline_in_wav[0]) {
         fprintf(stderr,"--pace is for --offline-wav replay\n"); return 2;
     }
-    net_fifo_init(&g_net_fifo);
     delay_line_init(&g_ref_delay_line);
 
     DUTDspState dsp;
@@ -2027,6 +2162,13 @@ int main(int argc, char **argv) {
             dut_dsp_destroy(&dsp);
             return 1;
         }
+        if (in_wav->sample_rate != P2P_SAMPLE_RATE || in_wav->bits_per_sample != 16 ||
+            in_wav->channels < num_mics || in_wav->channels > MAX_MIC_CHANNELS) {
+            fprintf(stderr, "Expected 16 kHz PCM16 with at least %d input channels\n", num_mics);
+            WavFile_Close(in_wav);
+            dut_dsp_destroy(&dsp);
+            return 1;
+        }
         WavFile *out_wav = WavFile_OpenWrite(g_cfg.offline_out_wav, 1, P2P_SAMPLE_RATE);
         if (!out_wav) {
             fprintf(stderr, "[Error] Cannot open offline output WAV: %s\n", g_cfg.offline_out_wav);
@@ -2034,6 +2176,15 @@ int main(int argc, char **argv) {
             dut_dsp_destroy(&dsp);
             return 1;
         }
+        uint32_t source_samples = in_wav->total_samples_per_channel;
+        /* WPE, spatial synthesis and NeuralRES each introduce one hop.
+         * DPDFNet2: one FIFO hop, one STFT hop and four model hops. */
+        uint32_t front_delay = (spatial_delay_frames(&dsp) + dsp.enable_aec) * P2P_FRAME_SAMPLES;
+        uint32_t ans_delay = dsp.use_dpdfnet ? 6 * DPDFNET_HOP_LEN :
+                             (dsp.neural_engine.config.enable_neural_ans ? 320 : 0);
+        uint32_t total_delay = front_delay + ans_delay;
+        OfflineSink output = {out_wav, total_delay, source_samples};
+        printf("[DUT-Offline] Compensating %u samples of pipeline delay\n", total_delay);
         int in_ch = in_wav->channels;
         int16_t raw_buf[P2P_FRAME_SAMPLES * MAX_MIC_CHANNELS];
         int16_t mic_ch[MAX_MIC_CHANNELS][P2P_FRAME_SAMPLES];
@@ -2043,7 +2194,8 @@ int main(int argc, char **argv) {
         float gain_tbl[MAX_MIC_CHANNELS];
         init_mic_gains(gain_tbl, num_mics, has_custom_gains, custom_gains);
         if (g_cfg.dump_stages_dir[0] != '\0') {
-            stage_dump_open(g_cfg.dump_stages_dir);
+            stage_dump_open(g_cfg.dump_stages_dir, &output,
+                            g_cfg.denoise_after_nvidia ? front_delay : total_delay);
         }
 
         if (g_cfg.enable_nvidia) {
@@ -2053,10 +2205,10 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[Error] Required NVIDIA model or executable not found\n");
                 exit(1);
             } else {
-                nvidia_bridge_start(&g_nv_bridge, nv_model, nv_bin,
+                if (!nvidia_bridge_start(&g_nv_bridge, nv_model, nv_bin,
                                     g_cfg.nvidia_core_mask, g_cfg.nvidia_dry_gain,
-                                    true, -1, NULL, out_wav,
-                                    g_cfg.denoise_after_nvidia ? &dsp.dpdfnet : NULL);
+                                    true, -1, NULL, &output,
+                                    g_cfg.denoise_after_nvidia ? &dsp.dpdfnet : NULL)) return 1;
             }
         }
 
@@ -2069,7 +2221,18 @@ int main(int argc, char **argv) {
         if(g_cfg.offline_pace) usleep(800000);
         double input_clock=monotonic_ms();
         if(g_cfg.offline_pace) g_nv_bridge.input_clock_ms=input_clock;
-        while (WavFile_ReadInt16(in_wav, raw_buf, P2P_FRAME_SAMPLES) == P2P_FRAME_SAMPLES) {
+        bool read_failed = false;
+        uint64_t needed = (uint64_t)source_samples + total_delay;
+        for (uint64_t pos = 0; pos < needed; pos += P2P_FRAME_SAMPLES) {
+            uint32_t valid = pos < source_samples ? (uint32_t)(source_samples - pos) : 0;
+            if (valid > P2P_FRAME_SAMPLES) valid = P2P_FRAME_SAMPLES;
+            if (valid && WavFile_ReadInt16(in_wav, raw_buf, valid) != (int)valid) {
+                fprintf(stderr, "Truncated input WAV\n");
+                read_failed = true;
+                break;
+            }
+            memset(raw_buf + valid * in_ch, 0,
+                   (P2P_FRAME_SAMPLES - valid) * in_ch * sizeof(*raw_buf));
             if(g_cfg.offline_pace) pace_to(input_clock+(frames+1)*16.0);
             if (g_stage_dump.enabled) {
                 int16_t raw_avg[P2P_FRAME_SAMPLES];
@@ -2116,10 +2279,10 @@ int main(int argc, char **argv) {
                 if (frame_ms) frame_ms[frames] = dt_ms;
             }
             if (g_cfg.enable_nvidia) {
-                write(g_nv_bridge.to_nv_fd, clean_out, sizeof(clean_out));
+                write_nvidia_frame(&g_nv_bridge, clean_out);
             } else {
                 stage_dump_write(STAGE_12_FINAL_OUTPUT, clean_out, P2P_FRAME_SAMPLES);
-                WavFile_WriteInt16(out_wav, clean_out, P2P_FRAME_SAMPLES);
+                write_offline(&output, clean_out, P2P_FRAME_SAMPLES);
             }
             frames++;
         }
@@ -2129,6 +2292,13 @@ int main(int argc, char **argv) {
         }
         WavFile_Close(out_wav);
         stage_dump_close();
+        if (read_failed || output.remaining ||
+            (g_cfg.enable_nvidia && g_nv_bridge.output_samples != (uint64_t)frames * P2P_FRAME_SAMPLES)) {
+            fprintf(stderr, "Incomplete offline replay\n");
+            free(frame_ms);
+            dut_dsp_destroy(&dsp);
+            return 1;
+        }
         double avg_ms = frames ? (sum_ms / frames) : 0.0;
         double p95_ms = max_ms;
         if (frame_ms && frames > 0) {
@@ -2138,7 +2308,7 @@ int main(int argc, char **argv) {
         }
         free(frame_ms);
         printf("[DUT-Offline] Processed %u frames (%.2f s) | avg=%.3f ms/16ms (RTF=%.4f), p95=%.3f ms, max=%.3f ms, >16ms=%u -> %s\n",
-               frames, frames * (float)P2P_FRAME_SAMPLES / P2P_SAMPLE_RATE,
+               frames, source_samples / (float)P2P_SAMPLE_RATE,
                avg_ms, avg_ms / 16.0, p95_ms, max_ms, over16, g_cfg.offline_out_wav);
         dut_dsp_destroy(&dsp);
         return 0;
@@ -2184,9 +2354,13 @@ int main(int argc, char **argv) {
 
     net_fifo_init(&g_net_fifo);
     pthread_t spk_tid;
-    pthread_create(&spk_tid, NULL, spk_thread_func, NULL);
+    if (pthread_create(&spk_tid, NULL, spk_thread_func, NULL) != 0) {
+        fprintf(stderr, "Cannot start playback thread\n");
+        return 1;
+    }
 
     int send_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (send_sock < 0) { perror("UDP sender"); return 1; }
 
     FILE *fp_inject = NULL;
     if (g_cfg.inject_wav_path[0] != '\0') {
@@ -2241,7 +2415,9 @@ int main(int argc, char **argv) {
     return_pkt.magic = P2P_MAGIC;
     return_pkt.samples = P2P_FRAME_SAMPLES;
     uint32_t out_seq = 0;
-    bool s_recording_started = (target_samples == 0);
+    uint64_t capture_pos = 0;
+    record_length = target_samples;
+    if (!target_samples) atomic_store(&record_start, 0);
     int last_printed_sec = -1;
 
     /* Gain vector across mic channels */
@@ -2255,10 +2431,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "[Error] Required NVIDIA model or executable not found\n");
             exit(1);
         } else {
-            nvidia_bridge_start(&g_nv_bridge, nv_model, nv_bin,
+            if (!nvidia_bridge_start(&g_nv_bridge, nv_model, nv_bin,
                                 g_cfg.nvidia_core_mask, g_cfg.nvidia_dry_gain,
                                 false, send_sock, fp_record_clean, NULL,
-                                g_cfg.denoise_after_nvidia ? &dsp.dpdfnet : NULL);
+                                g_cfg.denoise_after_nvidia ? &dsp.dpdfnet : NULL)) return 1;
         }
     }
 
@@ -2271,19 +2447,16 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        /* 1. Untouched hardware frames read; post-calibrated PCM recorded below */
-
-
         /* 2. Pull net far-end audio and write to speaker (apply -3 dB headroom to avoid PA clipping) */
         bool has_net_ref = net_fifo_pull(&g_net_fifo, spk_now, 3);
         if (has_net_ref) {
-            if (!s_recording_started) {
-                s_recording_started = true;
+            if (atomic_load(&record_start) == UINT64_MAX) {
+                atomic_store(&record_start, capture_pos);
                 printf("\n======================================================================\n");
-                printf(" [DUT-Record] Far-End Audio Stream Detected! 60s Test Started!\n");
-                printf(" >>>>> SECONDS  0 - 30: SINGLE-TALK (Far-end playing, keep quiet) <<<<<\n");
-                printf(" >>>>> SECONDS 30 - 60: DOUBLE-TALK (Speak into the microphone array) <<<<<\n");
-                printf("======================================================================\n\n");
+                printf(" [DUT-Record] Far-end audio detected. Recording %d seconds.\n", record_sec);
+                if (record_sec >= 60) {
+                    printf(" Keep quiet for 30 seconds, then speak for double-talk.\n");
+                }
                 fflush(stdout);
             }
             for (int i = 0; i < P2P_FRAME_SAMPLES; ++i) {
@@ -2321,11 +2494,13 @@ int main(int argc, char **argv) {
         }
 
         /* Record unchanged capture samples; calibration belongs to mic_ch only */
-        if (s_recording_started && fp_record_raw) {
-            fwrite(mic_raw, sizeof(int16_t), P2P_FRAME_SAMPLES * g_cfg.mic_channels, fp_record_raw);
+        uint32_t count = recording_count(capture_pos);
+        capture_pos += P2P_FRAME_SAMPLES;
+        if (count && fp_record_raw &&
+            fwrite(mic_raw, sizeof(int16_t) * g_cfg.mic_channels, count, fp_record_raw) != count) {
+            perror("Raw recording");
+            exit(1);
         }
-
-
 
         if (g_cfg.ref_channel >= 0 && g_cfg.ref_channel < g_cfg.mic_channels) {
             /* True Hardware Loopback Reference */
@@ -2368,25 +2543,31 @@ int main(int argc, char **argv) {
 
         dut_dsp_process_frame(&dsp, mic_ch, ref_signal, aec_error_fused, clean_out);
 
-        if (s_recording_started && fp_record_err) {
-            fwrite(aec_error_fused, sizeof(int16_t), P2P_FRAME_SAMPLES, fp_record_err);
+        if (count && fp_record_err &&
+            fwrite(aec_error_fused, sizeof(int16_t), count, fp_record_err) != count) {
+            perror("AEC recording");
+            exit(1);
         }
 
         if (g_cfg.enable_nvidia) {
-            write(g_nv_bridge.to_nv_fd, clean_out, sizeof(clean_out));
+            write_nvidia_frame(&g_nv_bridge, clean_out);
         } else {
-            if (s_recording_started && fp_record_clean) {
-                fwrite(clean_out, sizeof(int16_t), P2P_FRAME_SAMPLES, fp_record_clean);
+            if (count && fp_record_clean &&
+                fwrite(clean_out, sizeof(int16_t), count, fp_record_clean) != count) {
+                perror("Clean recording");
+                exit(1);
             }
 
-            if (g_cfg.peer_known) {
+            struct sockaddr_in peer;
+            uint32_t timestamp;
+            if (snapshot_peer(&peer, &timestamp)) {
+                return_pkt.timestamp_ms = timestamp;
                 return_pkt.seq = ++out_seq;
-                return_pkt.timestamp_ms = g_last_far_timestamp_ms;
                 return_pkt.flags = g_cfg.enable_aec ? 1 : 0;
                 memcpy(return_pkt.pcm, clean_out, sizeof(clean_out));
 
                 sendto(send_sock, &return_pkt, sizeof(return_pkt), 0,
-                       (struct sockaddr*)&g_cfg.peer_addr, sizeof(g_cfg.peer_addr));
+                       (struct sockaddr*)&peer, sizeof(peer));
 
                 if (out_seq % 50 == 0) {
                     float agc_gain = AdaptiveAGC_GetCurrentGain(&dsp.agc) *
@@ -2415,10 +2596,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (s_recording_started && (raw_multi_path || raw_clean_path || raw_err_path)) {
-            recorded_samples += P2P_FRAME_SAMPLES;
+        if (count) {
+            recorded_samples += count;
             int cur_sec = (int)(recorded_samples / P2P_SAMPLE_RATE);
-            if (cur_sec != last_printed_sec && cur_sec % 5 == 0 && cur_sec <= record_sec) {
+            if (record_sec >= 60 && cur_sec != last_printed_sec && cur_sec % 5 == 0 && cur_sec < record_sec) {
                 last_printed_sec = cur_sec;
                 if (cur_sec == 30) {
                     printf("\n**********************************************************************\n");

@@ -19,7 +19,7 @@ extern "C" {
 
 typedef struct {
     float min_gain_linear;       /* Minimum gain floor (e.g. 0.01f = -40dB, default 0.03f = -30dB) */
-    float res_aggressiveness;    /* Residual echo suppression weight (default 1.2f) */
+    float res_aggressiveness;    /* Residual echo suppression weight (default 1.25f) */
     float ans_aggressiveness;    /* Noise suppression weight (default 1.0f) */
     bool  enable_neural_ans;     /* Enable neural noise suppression */
     bool  enable_neural_res;     /* Enable neural residual echo suppression */
@@ -43,7 +43,6 @@ typedef struct {
     /* Overlap-Save state buffers */
     float                 prev_error_time[DEFAULT_FRAME_SIZE];
     float                 prev_echo_time[DEFAULT_FRAME_SIZE];
-    float                 prev_ref_time[DEFAULT_FRAME_SIZE];
     float                 synthesis_buf[DEFAULT_FRAME_SIZE * 2];
 
     /* Last computed gains & 257-bin WOLA state */

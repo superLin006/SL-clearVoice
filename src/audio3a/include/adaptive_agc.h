@@ -36,7 +36,8 @@ typedef struct {
 
 typedef struct {
     AGCConfig     config;
-    float         current_gain;
+    float         current_gain;    /* sustained RMS controller */
+    float         applied_gain;    /* last ramp endpoint including temporary peak clamp */
     float         smoothed_rms;
     float         expand_env;      /* slow speech envelope used by downward expansion */
     float         expand_gain;     /* smoothed attenuation applied by the expander (1.0 = none) */

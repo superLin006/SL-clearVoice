@@ -14,6 +14,7 @@ extern "C" {
 #define AEC_NUM_BINS         (AEC_FFT_SIZE / 2 + 1) /* 257 bins */
 #define AEC_MAX_PARTITIONS   16    /* Up to 16 * 16ms = 256ms tail */
 #define AEC_NLMS_TAPS        640   /* 40ms sample-by-sample Two-Path VSS-NLMS */
+#define AEC_CONVERGENCE_FRAMES 16 /* Frames of low residual power before protecting foreground */
 #define AEC_MAX_PRE_DELAY    512   /* Up to 32ms pre-delay */
 
 typedef struct {
@@ -41,6 +42,8 @@ typedef struct {
     double          norm_x;
     float           err_pow_smooth;
     bool            fg_valid;
+    int             convergence_frames;
+    int             bg_wins;
 
     /* Reference history in frequency domain [partition][bin] */
     Complex32       X_history[AEC_MAX_PARTITIONS][AEC_NUM_BINS];

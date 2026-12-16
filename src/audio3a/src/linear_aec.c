@@ -9,7 +9,7 @@ void LinearAEC_GetDefaultConfig(LinearAECConfig *config) {
     config->sample_rate = 16000;
     config->num_partitions = 8;
     config->step_size = 0.25f;
-    config->leakage = 0.99995f;
+    config->leakage = 0.999995f;
     config->min_erle_freeze = 1.5f;
     config->pre_delay_samples = 130; /* 130 samples aligns RK3588 soft loopback to direct path at tap 16 */
 }
@@ -49,6 +49,8 @@ void LinearAEC_Reset(LinearAEC *aec) {
     aec->norm_x = 0.0;
     aec->err_pow_smooth = 1e-4f;
     aec->fg_valid = false;
+    aec->convergence_frames = 0;
+    aec->bg_wins = 0;
 
     memset(aec->X_history, 0, sizeof(aec->X_history));
     memset(aec->W, 0, sizeof(aec->W));
@@ -84,14 +86,12 @@ void LinearAEC_ProcessFloat(
     float f_efg[AEC_FRAME_SIZE];
     float f_dbg[AEC_FRAME_SIZE];
     float f_dfg[AEC_FRAME_SIZE];
-    float f_xc[AEC_FRAME_SIZE];
 
     double y_sum = 0.0;
     double e_bg_sum = 0.0;
     double e_fg_sum = 0.0;
     double d_fg_sum = 0.0;
     double d_bg_sum = 0.0;
-    double xc_sum = 0.0;
     double e_ref = 0.0;
     double cross_ex_sum = 0.0;
 
@@ -124,7 +124,10 @@ void LinearAEC_ProcessFloat(
         memcpy(delayed_ref, ref_in, AEC_FRAME_SIZE * sizeof(float));
     }
 
-    const float leak = aec->config.leakage;
+    /* Slow both adaptation and leakage during double-talk. Otherwise the
+     * filter still forgets half the echo path in less than one second. */
+    const float step_factor = aec->is_double_talk ? 0.01f : 1.0f;
+    const float leak = 1.0f - step_factor * (1.0f - aec->config.leakage);
 
     for (int i = 0; i < AEC_FRAME_SIZE; ++i) {
         int pos = aec->ring_pos;
@@ -153,20 +156,17 @@ void LinearAEC_ProcessFloat(
 
         float e_bg = y - d_bg;
         float e_fg = y - d_fg;
-        float xc = x_vec[aec->peak_tap]; /* Dynamic direct-path acoustic tap */
 
         f_ebg[i] = e_bg;
         f_efg[i] = e_fg;
         f_dbg[i] = d_bg;
         f_dfg[i] = d_fg;
-        f_xc[i]  = xc;
 
         y_sum += (double)y * (double)y;
         e_bg_sum += (double)e_bg * (double)e_bg;
         e_fg_sum += (double)e_fg * (double)e_fg;
         d_bg_sum += (double)d_bg * (double)d_bg;
         d_fg_sum += (double)d_fg * (double)d_fg;
-        xc_sum += (double)xc * (double)xc;
         e_ref += (double)x_new_val * (double)x_new_val;
 
         float e_best = (aec->fg_valid && e_fg_sum < e_bg_sum) ? e_fg : e_bg;
@@ -179,7 +179,6 @@ void LinearAEC_ProcessFloat(
         }
 
         if (aec->norm_x > 0.01f) {
-            float step_factor = aec->is_double_talk ? 0.01f : 1.0f;
             float denom = (float)aec->norm_x + 0.02f;
             float step = (step_factor * mu_base * e_bg) / denom;
             for (int k = 0; k < L; ++k) {
@@ -188,7 +187,9 @@ void LinearAEC_ProcessFloat(
         }
     }
 
-    float cur_ref = (float)e_ref;
+    /* The residual and the predicted echo are both in microphone units.
+     * Digital playback power varies independently of acoustic coupling. */
+    float cur_ref = (float)d_fg_sum;
     aec->ref_reverb_energy = 0.85f * aec->ref_reverb_energy;
     if (cur_ref > aec->ref_reverb_energy) {
         aec->ref_reverb_energy = cur_ref;
@@ -206,27 +207,32 @@ void LinearAEC_ProcessFloat(
         }
     }
 
-    /* Two-Path Foreground / Background transfer logic */
+    /* The adapting filter can fit near speech within a frame. Once the
+     * foreground has converged, do not replace it on a single such win.
+     * Sustained improvement still allows a changed room path to take over. */
+    bool valid = aec->fg_valid;
+    bool training = aec->convergence_frames < AEC_CONVERGENCE_FRAMES;
+    bool improves = e_bg_sum < 0.90 * e_fg_sum && e_bg_sum < 0.25 * y_sum;
+    bool reliable = e_bg_sum < 0.005 * y_sum;
+    if (!aec->is_double_talk && e_ref > 1e-4 && y_sum > 1e-5 && improves) {
+        if (aec->bg_wins < 12) ++aec->bg_wins;
+    } else {
+        aec->bg_wins = 0;
+    }
+    bool allow_update = training || reliable || aec->bg_wins == 12;
     if (!aec->is_double_talk && e_ref > 1e-4) {
-        if (!aec->fg_valid && e_bg_sum < 0.92 * y_sum) {
+        if ((!valid && e_bg_sum < 0.92 * y_sum) || (improves && allow_update)) {
             memcpy(w_fg, w_bg, L * sizeof(float));
             aec->fg_valid = true;
-        } else if (aec->fg_valid && e_bg_sum < 0.90 * e_fg_sum && e_bg_sum < y_sum) {
-            memcpy(w_fg, w_bg, L * sizeof(float));
-        } else if (aec->fg_valid && e_bg_sum > 2.0 * e_fg_sum && y_sum > 1e-4) {
+            aec->bg_wins = 0;
+        } else if (valid && e_bg_sum > 2.0 * e_fg_sum && y_sum > 1e-4) {
             memcpy(w_bg, w_fg, L * sizeof(float));
         }
+        if (training && valid && y_sum > 1e-3 && e_fg_sum < 0.025 * y_sum)
+            ++aec->convergence_frames;
     }
-
-    /* Select the optimal filter path */
-    bool use_fg = false;
-    if (aec->fg_valid && e_fg_sum <= e_bg_sum) {
-        use_fg = true;
-    } else if (e_bg_sum < y_sum) {
-        use_fg = false;
-    } else if (aec->fg_valid) {
-        use_fg = true;
-    }
+    bool use_fg = valid && (!allow_update || aec->is_double_talk ||
+                            e_fg_sum <= e_bg_sum || e_bg_sum > 0.25 * y_sum);
 
     float best_err_sum = (float)(use_fg ? e_fg_sum : e_bg_sum);
     bool filter_diverged = (best_err_sum > 1.25f * (float)y_sum && y_sum > 1e-4);

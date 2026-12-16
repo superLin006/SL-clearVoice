@@ -65,10 +65,14 @@ bool TransientCrossover_ProcessFloat(TransientCrossover *tc, float *pcm,
     if (!tc || !pcm || num_samples <= 0) return false;
 
     float peak = 0.0f;
+    int peak_index = 0;
     double sum_sq = 0.0;
     for (int i = 0; i < num_samples; ++i) {
         float a = fabsf(pcm[i]);
-        if (a > peak) peak = a;
+        if (a > peak) {
+            peak = a;
+            peak_index = i;
+        }
         sum_sq += (double)pcm[i] * (double)pcm[i];
     }
     float rms = sqrtf((float)(sum_sq / num_samples)) + 1e-6f;
@@ -85,6 +89,10 @@ bool TransientCrossover_ProcessFloat(TransientCrossover *tc, float *pcm,
     float target_gain = active ? tc->min_hp_gain : 1.0f;
     float alpha = active ? tc->attack_alpha : tc->release_alpha;
     float limit = tc->tanh_limit;
+    const float bypass_gain = 0.99f;
+    float mix_scale = 1.0f / fmaxf(bypass_gain - tc->min_hp_gain, 1e-6f);
+    /* Even a hit at sample zero must see the full limiter at its peak. */
+    float attack_step = triggered ? 1.0f / (peak_index + 1) : 0.0f;
 
     for (int i = 0; i < num_samples; ++i) {
         float x = pcm[i];
@@ -94,9 +102,12 @@ bool TransientCrossover_ProcessFloat(TransientCrossover *tc, float *pcm,
         tc->hp_gain += alpha * (target_gain - tc->hp_gain);
         float y = lp + tc->hp_gain * hp;
 
-        /* Soft limiter only while attenuating/recovering so clean speech stays linear */
-        if (active || tc->hp_gain < 0.99f) {
-            y = limit * tanhf(y / limit);
+        /* Follow the high-band envelope on both attack and release. Hard
+         * switching tanh on a nonzero sample also steps the low band. */
+        if (tc->hp_gain < bypass_gain) {
+            float envelope = (bypass_gain - tc->hp_gain) * mix_scale;
+            float mix = fminf(1.0f, fmaxf(envelope, (i + 1) * attack_step));
+            y += mix * (limit * tanhf(y / limit) - y);
         }
         pcm[i] = y;
     }

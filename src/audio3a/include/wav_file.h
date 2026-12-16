@@ -10,6 +10,7 @@ extern "C" {
 
 typedef struct {
     FILE *fp;
+    int writing;
     int channels;
     int sample_rate;
     int bits_per_sample;

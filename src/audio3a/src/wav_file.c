@@ -1,5 +1,6 @@
 #include "wav_file.h"
 #include <stdlib.h>
+#include <stddef.h>
 #include <string.h>
 
 #pragma pack(push, 1)
@@ -25,18 +26,38 @@ WavFile* WavFile_OpenRead(const char *filename) {
     FILE *fp = fopen(filename, "rb");
     if (!fp) return NULL;
 
-    RiffHeader header;
-    if (fread(&header, 1, sizeof(header), fp) != sizeof(header)) {
-        fclose(fp);
-        return NULL;
+    /* Walk the RIFF chunks: metadata and format extensions are not PCM. */
+    RiffHeader header = {0};
+    if (fread(&header, 1, 12, fp) != 12 || memcmp(header.riff, "RIFF", 4) ||
+        memcmp(header.wave, "WAVE", 4)) goto invalid;
+    for (;;) {
+        char id[4];
+        uint32_t size;
+        if (fread(id, 1, 4, fp) != 4 || fread(&size, 4, 1, fp) != 1) goto invalid;
+        if (!memcmp(id, "data", 4)) {
+            if (!header.channels || header.bits_per_sample != 16 ||
+                size % (2u * header.channels)) goto invalid;
+            header.data_size = size;
+            break;
+        }
+        if (!memcmp(id, "fmt ", 4)) {
+            unsigned char *fmt = (unsigned char *)&header + offsetof(RiffHeader, format_type);
+            if (size < 16 || fread(fmt, 1, 16, fp) != 16) goto invalid;
+            size -= 16;
+            if (header.format_type == 0xfffe) {
+                /* WAVE_FORMAT_EXTENSIBLE with PCM subtype. */
+                unsigned char ext[24];
+                static const unsigned char pcm[16] = {
+                    1,0,0,0,0,0,16,0,128,0,0,170,0,56,155,113
+                };
+                if (size < sizeof(ext) || fread(ext, 1, sizeof(ext), fp) != sizeof(ext) ||
+                    memcmp(ext + 8, pcm, sizeof(pcm))) goto invalid;
+                size -= sizeof(ext);
+            } else if (header.format_type != 1) goto invalid;
+        }
+        if (fseek(fp, (long)size + (size & 1), SEEK_CUR)) goto invalid;
     }
 
-    if (memcmp(header.riff, "RIFF", 4) != 0 || memcmp(header.wave, "WAVE", 4) != 0) {
-        fclose(fp);
-        return NULL;
-    }
-
-    /* Handle possible non-standard chunk ordering if needed, or standard PCM */
     WavFile *wav = (WavFile*)calloc(1, sizeof(WavFile));
     if (!wav) {
         fclose(fp);
@@ -51,6 +72,10 @@ WavFile* WavFile_OpenRead(const char *filename) {
     int bytes_per_sample = (wav->bits_per_sample / 8) * wav->channels;
     wav->total_samples_per_channel = (bytes_per_sample > 0) ? (header.data_size / bytes_per_sample) : 0;
     return wav;
+
+invalid:
+    fclose(fp);
+    return NULL;
 }
 
 int WavFile_ReadInt16(WavFile *wav, int16_t *buffer, int num_samples_per_channel) {
@@ -72,6 +97,7 @@ WavFile* WavFile_OpenWrite(const char *filename, int channels, int sample_rate) 
     }
 
     wav->fp = fp;
+    wav->writing = 1;
     wav->channels = channels;
     wav->sample_rate = sample_rate;
     wav->bits_per_sample = 16;
@@ -110,7 +136,7 @@ int WavFile_WriteInt16(WavFile *wav, const int16_t *buffer, int num_samples_per_
 
 void WavFile_Close(WavFile *wav) {
     if (!wav) return;
-    if (wav->fp) {
+    if (wav->fp && wav->writing) {
         /* Rewind and fix sizes */
         fseek(wav->fp, 0, SEEK_SET);
         RiffHeader header;
@@ -130,8 +156,7 @@ void WavFile_Close(WavFile *wav) {
         header.data_size = wav->data_bytes;
 
         fwrite(&header, 1, sizeof(header), wav->fp);
-        fclose(wav->fp);
-        wav->fp = NULL;
     }
+    if (wav->fp) fclose(wav->fp);
     free(wav);
 }

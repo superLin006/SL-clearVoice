@@ -113,6 +113,7 @@ int AdaptiveAGC_Init(AdaptiveAGC *agc, const AGCConfig *config, int sample_rate)
 void AdaptiveAGC_Reset(AdaptiveAGC *agc) {
     if (!agc) return;
     agc->current_gain = 1.0f;
+    agc->applied_gain = 1.0f;
     agc->smoothed_rms = 0.001f;
     agc->expand_env = 0.001f;
     agc->expand_gain = 1.0f;
@@ -171,7 +172,10 @@ void AdaptiveAGC_ProcessFloat(
     }
 
     /* 2. Compute Target Gain with Active Speech Tracking & Pause Hold */
-    float start_gain = agc->current_gain;
+    /* A peak clamp can end well below the sustained controller. Restarting
+     * from the controller would undo that attenuation in one sample. */
+    float start_gain = agc->applied_gain;
+    float start_expand = agc->expand_gain;
     float target_gain = agc->current_gain;
 
     /* Gate: must have active VAD AND frame energy above noise floor + min_gate */
@@ -277,19 +281,15 @@ void AdaptiveAGC_ProcessFloat(
 
     /* On sharp onset clamping, ramp down within 2ms (32 samples @ 16kHz) so the first syllable never pops. */
     int ramp_samples = (fast_clamp && end_gain < start_gain && num_samples > 32) ? 32 : num_samples;
-    float gain_step = (end_gain - start_gain) / (float)ramp_samples;
+    float gain_step = (ramp_samples > 1) ? (end_gain - start_gain) / (ramp_samples - 1) : 0.0f;
+    float expand_step = (num_samples > 1) ? (agc->expand_gain - start_expand) / (num_samples - 1) : 0.0f;
+    agc->applied_gain = end_gain;
 
     /* 3. Sample-by-Sample Gain Interpolation, EQ, and Soft Limiter */
-    float g = start_gain;
     for (int i = 0; i < num_samples; ++i) {
-        if (i < ramp_samples) {
-            g += gain_step;
-        } else {
-            g = end_gain;
-        }
-        /* expand_gain is an independent, smoothed attenuation factor; applying it
-         * here keeps it from compounding into the persistent AGC integrator. */
-        float y = in_audio[i] * g * agc->expand_gain;
+        float g = i < ramp_samples - 1 ? start_gain + i * gain_step : end_gain;
+        float expand = i < num_samples - 1 ? start_expand + i * expand_step : agc->expand_gain;
+        float y = in_audio[i] * g * expand;
 
         /* Equalizer stages: 4th-order 85Hz HPF + Presence EQ (NO 5.5kHz notch!) */
         if (agc->config.enable_eq) {

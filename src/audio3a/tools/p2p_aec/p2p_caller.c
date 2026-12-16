@@ -127,10 +127,10 @@ static void* recv_thread_func(void *arg) {
 
     P2PPacket pkt;
     while (g_running) {
-        ssize_t n = recvfrom(sock, &pkt, sizeof(pkt), 0, NULL, NULL);
+        ssize_t n = recvfrom(sock, &pkt, sizeof(pkt), MSG_TRUNC, NULL, NULL);
         if (n <= 0) continue;
 
-        if (pkt.magic != P2P_MAGIC) continue;
+        if (n != sizeof(pkt) || pkt.magic != P2P_MAGIC || pkt.samples != P2P_FRAME_SAMPLES) continue;
 
         uint32_t now = get_time_ms();
         if (now >= pkt.timestamp_ms) {

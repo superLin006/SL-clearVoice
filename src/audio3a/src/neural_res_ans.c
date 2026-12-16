@@ -10,7 +10,7 @@
 void NeuralRESANS_GetDefaultConfig(NeuralConfig *config) {
     if (!config) return;
     config->min_gain_linear = 0.00001f;
-    config->res_aggressiveness = 1.35f;
+    config->res_aggressiveness = 1.25f;
     config->ans_aggressiveness = 1.0f;
     config->enable_neural_ans = true;
     config->enable_neural_res = true;
@@ -48,7 +48,6 @@ void NeuralRESANS_Reset(NeuralRESANS *engine) {
     memset(engine->gru_state, 0, sizeof(engine->gru_state));
     memset(engine->prev_error_time, 0, sizeof(engine->prev_error_time));
     memset(engine->prev_echo_time, 0, sizeof(engine->prev_echo_time));
-    memset(engine->prev_ref_time, 0, sizeof(engine->prev_ref_time));
     memset(engine->synthesis_buf, 0, sizeof(engine->synthesis_buf));
     for (int b = 0; b < NUM_BARK_BANDS; ++b) {
         engine->last_bark_gains[b] = 1.0f;
@@ -98,46 +97,31 @@ void NeuralRESANS_ProcessFloat(
     if (engine->config.enable_neural_res && (echo_est_in || ref_in)) {
         float time_err[DEFAULT_FRAME_SIZE * 2];
         float time_echo[DEFAULT_FRAME_SIZE * 2];
-        float time_ref[DEFAULT_FRAME_SIZE * 2];
 
         for (int i = 0; i < N; ++i) {
             time_err[i]      = engine->prev_error_time[i] * engine->wola_win[i];
             time_err[N + i]  = error_in[i]                * engine->wola_win[N + i];
             time_echo[i]     = echo_est_in ? (engine->prev_echo_time[i] * engine->wola_win[i]) : 0.0f;
             time_echo[N + i] = echo_est_in ? (echo_est_in[i]            * engine->wola_win[N + i]) : 0.0f;
-            time_ref[i]      = ref_in ? (engine->prev_ref_time[i] * engine->wola_win[i]) : 0.0f;
-            time_ref[N + i]  = ref_in ? (ref_in[i]                * engine->wola_win[N + i]) : 0.0f;
         }
         memcpy(engine->prev_error_time, error_in, N * sizeof(float));
         if (echo_est_in) memcpy(engine->prev_echo_time, echo_est_in, N * sizeof(float));
-        if (ref_in) memcpy(engine->prev_ref_time, ref_in, N * sizeof(float));
 
         Complex32 E_freq[NUM_FFT_BINS];
         Complex32 D_freq[NUM_FFT_BINS];
-        Complex32 R_freq[NUM_FFT_BINS];
         FastFFT_RealForward(&engine->fft, time_err, E_freq);
         FastFFT_RealForward(&engine->fft, time_echo, D_freq);
-        FastFFT_RealForward(&engine->fft, time_ref, R_freq);
 
         float P_e[NUM_FFT_BINS];
         float P_d[NUM_FFT_BINS];
-        float P_r[NUM_FFT_BINS];
-        float e_sum = 0.0f;
-        float r_sum = 0.0f;
 
         for (int k = 0; k < NUM_FFT_BINS; ++k) {
             float er = E_freq[k].r, ei = E_freq[k].i;
             float dr = D_freq[k].r, di = D_freq[k].i;
-            float rr = R_freq[k].r, ri = R_freq[k].i;
             float pe = er * er + ei * ei;
             float pd = dr * dr + di * di;
-            float pr = rr * rr + ri * ri;
             P_e[k] = pe;
             P_d[k] = pd;
-            P_r[k] = pr;
-
-            e_sum += pe;
-            r_sum += pr;
 
             /* Noise floor update */
             if (pe < engine->noise_psd[k]) {
@@ -146,8 +130,6 @@ void NeuralRESANS_ProcessFloat(
                 engine->noise_psd[k] = 0.995f * engine->noise_psd[k] + 0.005f * pe;
             }
         }
-        float e_energy = e_sum / (float)NUM_FFT_BINS;
-        float r_energy = r_sum / (float)NUM_FFT_BINS;
 
         /* Reverb decay on echo estimate */
         for (int k = 0; k < NUM_FFT_BINS; ++k) {
@@ -162,7 +144,7 @@ void NeuralRESANS_ProcessFloat(
              * Linear AEC residual ratio is ~0.15 of P_d (0.28f provides margin).
              * Spectral ANS factor applies over-subtraction on tracked noise_psd.
              */
-            float p_res = 0.28f * engine->echo_reverb_psd[k] + 1e-6f;
+            float p_res = 0.28f * (engine->config.res_aggressiveness / 1.25f) * engine->echo_reverb_psd[k] + 1e-6f;
             float p_interf = p_res;
             if (engine->config.enable_neural_ans) {
                 p_interf += engine->config.ans_aggressiveness * engine->noise_psd[k];

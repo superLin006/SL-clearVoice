@@ -80,6 +80,7 @@ int main(int argc, char **argv) {
     AdaptiveAGC agc;
     if (AdaptiveAGC_Init(&agc, &cfg, SR) != 0) { fprintf(stderr, "init failed\n"); return 1; }
     agc.current_gain = INIT_GAIN;
+    agc.applied_gain = INIT_GAIN;
     agc.smoothed_rms = cfg.target_level_rms / INIT_GAIN;
 
     float *out = calloc((size_t)n, sizeof(float));

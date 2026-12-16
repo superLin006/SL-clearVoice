@@ -51,9 +51,15 @@ sh scripts/board/replay_audio3a.sh /absolute/bundle input.raw10ch.wav output.wav
 
 原始文件不改写。本轮T32算子验收用 prepare_meeting_inputs.py 生成已记录SHA的副本；步骤见[验收报告](../../docs/reviews/2026-11-27-t32-operator-validation.md)。此前顺序实验中，meeting_3、4 的派生测试用 `--mic-pregain 43.96` / `69.12`，只放大麦克风；原电平测试另记。不要覆盖 `data/raw`。
 
-加 `--pace` 按 16 ms 节拍回放。`availability_p95_ms` 表示按输出样本索引计算的可用时间，不包含声卡或网络；DPDF/NeuralRES 的信号延迟还需对齐，不能视为声学端到端延迟。帧内 DSP 计时不含 NVIDIA 异步工作，整链吞吐要同时查看墙钟和 NVIDIA 日志。
+离线回放每帧处理 256 个采样点。末帧不足时补零，继续送入静音直到输出覆盖原始时长，再去掉链路启动延迟。默认 WPE、AEC/RES 和 DPDFNet2 路径共补偿 1472 个采样点（92 ms），其中 WPE 和 RES 各占 256 点，DPDFNet2 占 960 点。输出 WAV 与输入等长。更换模型或启用其他可选后端后，要重新测量信号延迟。
 
-离线输入按 256 样本帧处理；测试集均整帧。现有 DPDF 流程没有单独冲洗/补偿内部延迟，文件尾部需在评测中明确。比较应对齐并裁成相同有效区间，不能把填补的零参与评分。
+阶段文件 `00` 至 `10` 保留流式处理时的帧边界，便于检查每 256 点的增益连续性。`11` 至 `13` 按各自已有的延迟对齐。使用 `--denoise-after-nvidia` 时，`11` 只扣除前端延迟。对比旧版文件时，先按实际信号对齐。
+
+加 `--pace` 后，每 16 ms 输入一帧。日志中的 `output_samples` 只计算写入最终 WAV 的样本。`availability_p95_ms` 以每个输出块中首个写入样本在原音频中的时间为基准，包含已补偿的算法延迟和异步处理等待，不含声卡和网络。旧版计时使用未裁剪的输出索引，两批结果应分别比较。DSP 每帧耗时仍单独统计。
+
+实时 H64 通路把模型分批返回的音频拆成 256 点的包，按单调时钟每 16 ms 回传一包。`--record-sec` 启用后，原始音、回声消除输出和最终输出使用同一个触发帧和录音长度。录满后继续通话，只有加上 `--record-exit` 才会退出。实时文件保留实际链路延迟，硬件采集开始时仍有 6 帧预热。
+
+回归方法及测试范围见[语音链路复核](../../docs/reviews/2026-12-16-speech-path.md)。
 
 ## 两套入口的 NVIDIA 参数不同
 
@@ -76,6 +82,15 @@ sh scripts/board/replay_audio3a.sh /absolute/bundle input.raw10ch.wav output.wav
 复核用的是 `run_g7` 的 48 ms 交叠。两批数据的延迟和音质基线不同。
 
 ## 回归
+
+在仓库根目录检查 AGC、扩展器和瞬态限幅器的跨帧连续性。第二条测试使用默认顺序回放时通过 `--dump-stages` 保存的目录，可传多段录音。判据见[帧边界排查记录](../../docs/reviews/2026-12-12-frame-continuity.md)。
+
+```sh
+cc -std=c11 -O2 -Isrc/audio3a/include tests/check_frame_continuity.c \
+  src/audio3a/src/adaptive_agc.c src/audio3a/src/transient_crossover.c -lm -o /tmp/check_frame_continuity
+/tmp/check_frame_continuity
+python tests/check_gain_boundaries.py /path/to/stages
+```
 
 本地原生构建可验证线程归属、前级一致、帧数和错误处理：
 
