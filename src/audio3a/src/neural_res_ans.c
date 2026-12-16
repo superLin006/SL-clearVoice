@@ -83,6 +83,16 @@ void NeuralRESANS_SetVAD(NeuralRESANS *engine, int is_speech) {
     if (engine) engine->vad_speech_active = is_speech ? 1 : 0;
 }
 
+static const float kIdleGain = 0.0005f; /* -66 dB */
+
+void NeuralRESANS_ClearSpeechGain(NeuralRESANS *engine) {
+    if (!engine) return;
+    /* Retain the synthesis overlap for a windowed transition. The usual
+     * 0.80 gain smoother would pass the first few frames of the new echo. */
+    for (int k = 0; k < NUM_FFT_BINS; ++k)
+        engine->last_fft_gains[k] = kIdleGain;
+}
+
 void NeuralRESANS_ProcessFloat(
     NeuralRESANS *engine,
     const float *error_in,
@@ -152,7 +162,7 @@ void NeuralRESANS_ProcessFloat(
 
             float target_g;
             if (!engine->vad_speech_active) {
-                target_g = 0.0005f; /* -66 dB deep suppression during single-talk */
+                target_g = kIdleGain;
             } else {
                 float s_near = P_e[k] - 1.0f * p_interf;
                 if (s_near < 0.0f) s_near = 0.0f;

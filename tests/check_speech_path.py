@@ -21,6 +21,8 @@ def main():
     parser.add_argument('binary', type=Path)
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--raw', type=Path, default=Path('data/raw'))
+    parser.add_argument('--echo-recording', type=Path,
+                        help='Optional 60 s ten-channel capture with far-only then double-talk (30 s each)')
     args = parser.parse_args()
     cmd = [args.binary, '--mic-channels', '10', '--ref-channel', '8', '--wpe',
            '--wpe-taps', '8', '--wpe-delay', '3', '--no-dereverb', '--ans', 'dpdfnet', '--dpdfnet-model', args.model]
@@ -32,7 +34,7 @@ def main():
             assert np.max(np.abs(x)) < 1.0
             sf.write(src, x, 16000, format=fmt, subtype='PCM_16')
             subprocess.run(cmd + ['--offline-wav', src, dst], stdout=subprocess.DEVNULL,
-                           check=True, timeout=30)
+                           check=True, timeout=max(30, len(x) / 4000))
             y, rate = sf.read(dst)
             assert rate == 16000 and y.shape == (len(x),)
             return y
@@ -76,6 +78,40 @@ def main():
         early_mixed = replay(early + echo)[early_active]
         early_corr = np.corrcoef(early_mixed, early_ref)[0, 1]
         assert rms(early_mixed) > 0.005 and early_corr > 0.5, early_corr
+        # Challenge the near-only hold before a playback restart. Ch1 has
+        # stronger and earlier echo than the rest of the array.
+        restart = 64 * 256
+        resumed = np.zeros_like(raw)
+        playback = level(far[:len(raw), :8].mean(axis=1), -19)
+        playback[:restart] = 0
+        resumed[:, 8] = playback
+        for mic, delay in enumerate((132, 113, 134, 133, 140, 135, 142, 141)):
+            resumed[delay:, mic] = playback[:-delay] * (0.06 if mic == 1 else 0.02)
+            resumed[350:, mic] += 0.01 * playback[:-350]
+        rng = np.random.default_rng(70)
+        noise = resumed.copy()
+        noise[:restart, :8] = rng.normal(0, 0.0003, (restart, 8))
+        noise[restart // 2:restart, :8] += rng.normal(0, 0.00016, (restart // 2, 1))
+        first = slice(restart, restart + 4096)
+        assert rms(replay(noise)[first]) < 3e-5, 'Stale speech gain passed the playback onset'
+
+        # A real word spanning the transition must keep the return path open.
+        local = np.zeros_like(raw)
+        local[:, :8] = level(raw[:, :8], -48)
+        word = replay(local)[first]
+        overlap = replay(resumed + local)[first]
+        assert rms(overlap) > 0.005 and np.corrcoef(overlap, word)[0, 1] > 0.5, 'Local word lost'
+
+        if args.echo_recording:
+            captured, rate = sf.read(args.echo_recording)
+            assert rate == 16000 and captured.shape == (60 * rate, 10)
+            split = 30 * rate
+            assert rms(captured[:split, 8]) > 0.01 and rms(captured[split:, 8]) > 0.01
+            result = replay(captured)
+            assert not np.any(result[:split]), 'Nonzero far-only output on eight-mic fixture'
+            assert rms(result[split:]) > 0.01, 'Double-talk was muted on eight-mic fixture'
+            print('PASS eight-mic capture, silent far-only half and active double-talk half')
+
         # Delayed reflections and a decaying diffuse tail, without local speech.
         rng = np.random.default_rng(66)
         for mic in range(8):

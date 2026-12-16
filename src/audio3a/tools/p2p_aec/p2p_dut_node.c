@@ -317,6 +317,7 @@ typedef struct {
     #endif
     int hangover_counter;
     int dt_onset_streak;
+    int overlap_hold;
     double ref_energy_env;
     float smooth_gate;
     double e_ref_sum;
@@ -1558,6 +1559,7 @@ static void dut_dsp_process_frame(DUTDspState *st,
         st->mic_power_env = fmax(mic_fused_energy, 0.8 * st->mic_power_env);
         bool far_active = st->ref_energy_env >= 0.02;
         if (was_far_active != far_active) st->dt_onset_streak = 0;
+        double overlap_threshold = fmax(1.6e-5, 2.0 * st->near_noise_energy);
         bool candidate;
         if (!far_active) {
             double onset_energy = fmax(2.0e-9, st->near_noise_energy * 2.0);
@@ -1567,7 +1569,7 @@ static void dut_dsp_process_frame(DUTDspState *st,
              * fused residual. Avoid opening on a loud, well-cancelled echo. */
             int quorum = (st->num_mics + 1) / 2;
             candidate = (is_vad_active || is_vad_near) && near_votes >= quorum &&
-                        err_hpf_energy > fmax(1.6e-5, 2.0 * st->near_noise_energy) &&
+                        err_hpf_energy > overlap_threshold &&
                         err_fused_energy * P2P_FRAME_SAMPLES > 0.12 * st->mic_power_env;
         }
         if (!candidate) st->dt_onset_streak = 0;
@@ -1586,17 +1588,30 @@ static void dut_dsp_process_frame(DUTDspState *st,
             printf("[Transient-Pre] t=%.2fs cr=%.2f pk=%.3f\n", st->frame_idx * 0.016f, cr_fused, pk_fused);
         }
 
-        /* Do not carry the 1.2 s near-only hold into a far-end turn. */
-        if (far_active && st->hangover_counter > FAR_HANGOVER_FRAMES)
-            st->hangover_counter = FAR_HANGOVER_FRAMES;
-        if (is_dt_onset && !is_transient_hit) {
-            st->hangover_counter = far_active ? FAR_HANGOVER_FRAMES : HANGOVER_FRAMES_MAX;
-        } else if (st->hangover_counter > 0) {
-            if (!far_active && is_vad_near && !is_transient_hit &&
-                err_hpf_energy > fmax(5.0e-9, st->near_noise_energy * 1.5))
+        /* Quiet playback gaps can trigger the sensitive near-only VAD.
+         * Give overlap its own expiry: a near-only hold cannot by itself
+         * open the return path when playback starts or resumes. Keep a
+         * preceding local word if its unscaled level supports double-talk. */
+        bool onset = is_dt_onset && !is_transient_hit;
+        if (st->overlap_hold > 0) --st->overlap_hold;
+        if (far_active) {
+            if (onset) st->overlap_hold = FAR_HANGOVER_FRAMES;
+            st->hangover_counter = st->overlap_hold;
+            if (!was_far_active && !st->overlap_hold)
+                NeuralRESANS_ClearSpeechGain(&st->neural_engine);
+        } else {
+            bool continuing = st->hangover_counter > 0 && is_vad_near && !is_transient_hit &&
+                              err_hpf_energy > fmax(5.0e-9, st->near_noise_energy * 1.5);
+            if (onset || continuing) {
                 st->hangover_counter = HANGOVER_FRAMES_MAX;
-            else
-                st->hangover_counter--;
+                /* With playback quiet, an established local voice needs
+                 * 6 dB above noise and -60 dBFS. Use the higher threshold
+                 * for new speech in the presence of echo. */
+                if (err_hpf_energy > fmax(1.0e-6, 4.0 * st->near_noise_energy))
+                    st->overlap_hold = FAR_HANGOVER_FRAMES;
+            } else if (st->hangover_counter > 0) {
+                --st->hangover_counter;
+            }
         }
 
         /* 4. Neural RES (+ RNNoise fallback only if GTCRN inactive) */

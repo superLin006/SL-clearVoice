@@ -68,6 +68,8 @@ int  NeuralRESANS_Init(NeuralRESANS *engine, const NeuralConfig *config);
 void NeuralRESANS_Reset(NeuralRESANS *engine);
 void NeuralRESANS_Destroy(NeuralRESANS *engine);
 void NeuralRESANS_SetVAD(NeuralRESANS *engine, int is_speech);
+/* Drop stale spectral gain when playback resumes without local speech. */
+void NeuralRESANS_ClearSpeechGain(NeuralRESANS *engine);
 
 /*
  * Process one frame of audio (Float interface [-1.0f, 1.0f])
