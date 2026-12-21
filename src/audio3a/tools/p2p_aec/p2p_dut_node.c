@@ -1098,7 +1098,7 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
     st->agc_target_db = agc_target_db;
     st->agc_max_boost_db = agc_max_boost_db;
     st->smooth_gate = 0.05f;
-    st->near_noise_energy = 1.0e-6; /* Restore pre-2871917 noise floor. */
+    st->near_noise_energy = 1.0e-8;
 
     /* 0. Array Input High-Pass Filter (cuts 50Hz hum & structural vibration on mics & reference) */
     st->enable_input_hpf = enable_input_hpf && (hpf_cutoff_hz > 10.0f);
@@ -1113,13 +1113,13 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
         printf("[DUT-Main] Array Input HPF: [DISABLED]\n");
     }
 
-    /* 1. WebRTC VAD: Mode 3 for active-echo DT guard, Mode 2 for quiet pure-near-end speech */
+    /* 1. WebRTC VAD: Mode 3 for active-echo DT guard, Mode 1 for quiet pure-near-end speech */
     st->vad = WebRtcVad_Create();
     if (!st->vad || WebRtcVad_Init(st->vad) != 0 || WebRtcVad_set_mode(st->vad, 3) != 0) {
         fprintf(stderr, "[Warning] WebRTC VAD init failed\n");
     }
     st->vad_near = WebRtcVad_Create();
-    if (!st->vad_near || WebRtcVad_Init(st->vad_near) != 0 || WebRtcVad_set_mode(st->vad_near, 2) != 0) {
+    if (!st->vad_near || WebRtcVad_Init(st->vad_near) != 0 || WebRtcVad_set_mode(st->vad_near, 1) != 0) {
         fprintf(stderr, "[Warning] WebRTC near-end VAD init failed\n");
     }
 
@@ -1240,7 +1240,7 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
     agc_cfg.target_level_rms = has_post_ans ? 0.0891f : powf(10.0f, st->agc_target_db / 20.0f);
     agc_cfg.max_gain_db = has_post_ans ? fminf(18.0f, st->agc_max_boost_db) : st->agc_max_boost_db;
     agc_cfg.min_gain_db = -12.0f;
-    agc_cfg.noise_gate_threshold = 0.0005f; /* -66 dBFS: catches 5m PDM speech pre-ANS */
+    agc_cfg.noise_gate_threshold = 0.00008f; /* ~-82 dBFS for low-level voiced frames */
     agc_cfg.attack_time_ms = 10.0f;
     agc_cfg.release_time_ms = 220.0f;
     agc_cfg.silence_standby_gain = has_post_ans ? 2.5f : 1.0f; /* +8 dB far-field readiness pre-ANS only */
@@ -1257,7 +1257,7 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
     post_agc_cfg.target_level_rms = powf(10.0f, st->agc_target_db / 20.0f);
     post_agc_cfg.max_gain_db = has_post_ans ? fmaxf(0.0f, st->agc_max_boost_db - 18.0f) : 0.0f;
     post_agc_cfg.min_gain_db = -12.0f;
-    post_agc_cfg.noise_gate_threshold = 0.003f; /* -50.5 dBFS post-ANS: retains quiet far-field syllables */
+    post_agc_cfg.noise_gate_threshold = 0.0003f; /* ~-70 dBFS after denoising */
     post_agc_cfg.attack_time_ms = 10.0f;
     post_agc_cfg.release_time_ms = 280.0f;
     post_agc_cfg.silence_standby_gain = 1.0f; /* Keep post-ANS silence floor deep black (<-85 dBFS) */
@@ -1617,8 +1617,7 @@ static void dut_dsp_process_frame(DUTDspState *st,
         /* 4. Neural RES (+ RNNoise fallback only if GTCRN inactive) */
         stage_dump_write(STAGE_04_SPATIAL_FUSION, aec_error_fused, P2P_FRAME_SAMPLES);
         NeuralRESANS_SetVAD(&st->neural_engine, (st->hangover_counter > 0) ? 1 : 0);
-        /* Keep the constant residual-echo weight (1.25) instead of the dynamic 0.16 double-talk relief. */
-        st->neural_engine.config.res_aggressiveness = 1.25f;
+        st->neural_engine.config.res_aggressiveness = (far_active && st->hangover_counter > 0) ? 0.16f : 1.25f;
         NeuralRESANS_ProcessInt16(&st->neural_engine, aec_error_fused, echo_est_fused, ref_delayed, clean_out);
         stage_dump_write(STAGE_05_NEURAL_RES, clean_out, P2P_FRAME_SAMPLES);
     } else {
