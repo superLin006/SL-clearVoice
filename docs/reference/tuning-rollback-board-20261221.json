@@ -1,0 +1,29 @@
+{
+  "date": "2026-12-21",
+  "board": "Firefly RK3588 172.16.40.116",
+  "merged_commit": "ba20a17",
+  "baseline_commit": "6d9aa8f",
+  "revert_commit": "2e4d04b",
+  "dnsmos_mean": {
+    "6d9aa8f": {
+      "sig": 3.2022417956346985,
+      "bak": 4.0180298105460395,
+      "ovrl": 2.9163351201608045
+    },
+    "ba20a17": {
+      "sig": 3.192236041411024,
+      "bak": 4.007058951753502,
+      "ovrl": 2.901334313857328
+    }
+  },
+  "echo_60s": {
+    "2871917_far_nonzero": 11470,
+    "6d9aa8f_far_nonzero": 0,
+    "ba20a17_far_nonzero": 0,
+    "ba20a17_vs_6d9aa8f_doubletalk_corr": 0.992854
+  },
+  "npu": {
+    "blocks_per_version": 3439,
+    "over_budget": 0
+  }
+}
