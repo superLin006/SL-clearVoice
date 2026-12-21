@@ -69,3 +69,5 @@ python tests/check_chain_replay.py "$BIN" --model "$MODEL"
 python tests/check_nvidia_profile.py "$BIN" --model "$MODEL"
 python tests/check_live_pacing.py "$BIN" --model "$MODEL"
 ```
+
+2026-12-21 补记：其中 6 处音质敏感调参已按 [回退复核](2026-12-21-tuning-rollback.md) 恢复为 `14c5511` 的取值，结构修复与 `onset_energy` 下限保留。
