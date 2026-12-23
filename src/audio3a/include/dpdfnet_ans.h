@@ -53,6 +53,9 @@ void DPDFNetANS_SetPreGain(DPDFNetANS *eng, float pre_gain);
 /* First pass only. Call before each input block with the near-only decision. */
 void DPDFNetANS_SetNearSpeech(DPDFNetANS *eng, int near_only);
 
+/* Modulate first-pass recovery with a time-aligned array statistic in [0,1]. */
+void DPDFNetANS_SetArraySupport(DPDFNetANS *eng, float support);
+
 /* Enable adaptive protection on the post-NVIDIA pass before streaming.
  * Takes precedence over the fixed spectral blend. */
 void DPDFNetANS_EnableSpeechProtection(DPDFNetANS *eng);

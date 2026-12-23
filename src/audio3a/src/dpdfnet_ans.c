@@ -34,6 +34,8 @@ struct DPDFNetOrtCtx {
 
     int protect_weak;
     int protect_distant, near_only;
+    int use_array_support;
+    float array_now, array_history[DPDFNET_LOOKAHEAD];
     int near_history[DPDFNET_LOOKAHEAD];
     float voiced[DPDFNET_LOOKAHEAD];
     float speech_hold, speech_mix, fricative_mix, hiss_cut;
@@ -441,21 +443,37 @@ static void protect_distant(DPDFNetOrtCtx *ctx, const float *dry) {
                 ramp(energy, 0.0001f, 0.0006f);
     }
     float support = fminf(ctx->voiced[next], ctx->voiced[later]);
+    /* Use the current recovered spectrum and its immediate neighbour.
+     * 12 dB and 20 dB correspond to dry weights 0.2512 and 0.10.
+     * Do not feed the aligned input through continuously. */
+    float limit = 0.19f;
+    if (ctx->use_array_support) {
+        float spatial = 0.5f * (ctx->array_history[pos] + ctx->array_history[next]);
+        limit = 0.10f + 0.15118864f * ramp(spatial, 0.22f, 0.64f);
+        ctx->array_history[pos] = ctx->array_now;
+    }
     ctx->voiced[pos] = voice;
     if (!ctx->near_only || !ctx->near_history[pos]) {
         ctx->speech_hold = ctx->speech_mix = 0.0f;
     } else {
-        ctx->speech_hold = fmaxf(support, 0.91f * ctx->speech_hold);
+        /* A full voiced onset supports low-periodicity word endings.
+         * At 10 ms/hop the array hold halves in about 190 ms. Playback
+         * always clears this state above, independently of the decay. */
+        float decay = ctx->use_array_support ? 0.965f : 0.91f;
+        ctx->speech_hold = fmaxf(support, decay * ctx->speech_hold);
         float mid = band_power(dry, 5, 64);
         float ratio = sqrtf(band_power(ctx->spec_e, 5, 64) / (mid + 1e-12f));
-        float mix = 0.19f * ramp(ctx->speech_hold, 0.16f, 0.72f) *
-                    ramp(mid, 0.000012f, 0.00010f) * (1.0f - ramp(ratio, 0.04f, 0.24f));
+        float confidence = ctx->use_array_support ? ramp(ctx->speech_hold, 0.12f, 0.50f)
+                                                  : ramp(ctx->speech_hold, 0.16f, 0.72f);
+        float mix = limit * confidence * ramp(mid, 0.000012f, 0.00010f) *
+                    (1.0f - ramp(ratio, 0.04f, 0.24f));
         ctx->speech_mix += (mix > ctx->speech_mix ? 0.75f : 0.35f) * (mix - ctx->speech_mix);
     }
     ctx->near_history[pos] = ctx->near_only;
     if (ctx->speech_mix < 1e-5f) return;
+    float hf_taper = ctx->use_array_support ? 0.50f : 0.75f;
     for (int k = 0; k < DPDFNET_FREQ_BINS; ++k) {
-        float w = ctx->speech_mix * ramp(k, 2, 5) * (1.0f - 0.75f * ramp(k, 48, 96));
+        float w = ctx->speech_mix * ramp(k, 2, 5) * (1.0f - hf_taper * ramp(k, 48, 96));
         for (int j = 2*k; j <= 2*k+1; ++j)
             ctx->spec_e[j] += w * (dry[j] - ctx->spec_e[j]);
     }
@@ -650,6 +668,8 @@ void DPDFNetANS_Reset(DPDFNetANS *eng) {
     memset(ctx->dry_history, 0, sizeof(ctx->dry_history));
     ctx->dry_pos = 0;
     ctx->near_only = 0;
+    ctx->array_now = 0.0f;
+    memset(ctx->array_history, 0, sizeof(ctx->array_history));
     memset(ctx->near_history, 0, sizeof(ctx->near_history));
     memset(ctx->voiced, 0, sizeof(ctx->voiced));
     ctx->speech_hold = ctx->speech_mix = ctx->fricative_mix = ctx->hiss_cut = 0.0f;
@@ -669,6 +689,12 @@ void DPDFNetANS_SetPreGain(DPDFNetANS *eng, float pre_gain) {
     if (pre_gain < 0.25f) pre_gain = 0.25f;
     if (pre_gain > 8.0f) pre_gain = 8.0f;
     eng->pre_gain = pre_gain;
+}
+
+void DPDFNetANS_SetArraySupport(DPDFNetANS *eng, float support) {
+    if (!eng || !eng->ctx || !isfinite(support)) return;
+    eng->ctx->use_array_support = 1;
+    eng->ctx->array_now = fmaxf(0.0f, fminf(1.0f, support));
 }
 
 void DPDFNetANS_SetNearSpeech(DPDFNetANS *eng, int near_only) {

@@ -130,3 +130,24 @@ sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav distant.wav --protect-dist
 - `--protect-weak-speech` 只改第二次降噪。按相邻帧能量、谱峰和模型衰减量回混同一时刻的输入。辅音和微弱高频分别控制。
 - `--protect-distant-speech` 同时保护第一次降噪。近端语音门打开且回放参考不活跃时，使用连续帧的带限自相关和能量判断是否需要少量回混。可能保留远处其他人说话、咳嗽等声音，需按场景试听。
 - [实测与局限](../../docs/reviews/2026-12-23-505-speech.md)。给上述 `replay_505.py` 回放命令追加两个保护参数，可同时复现三个 B 组。复核本次 20 条固定数据用 `python tests/check_505_protection.py NEW_DIR`。其他数据请单独标注时间点。
+
+### DPDFNet2 全频衰减限制和八麦尾音实验
+
+[CEVA 的 ONNX 参考实现](https://github.com/ceva-ip/DPDFNet/blob/51c9d56cd92b051237b0ec9541ad39c7ab31050e/onnx_model/infer_dpdfnet_onnx.py#L151-L186)在模型外将增强谱与四跳前的输入谱混合。这里将同一公式移植到 C 流式链路，未改变默认启动参数。以下命令在构建好的包内执行。
+
+```sh
+# 原 B 的两级模型，只在第一级固定回混
+sh scripts/replay_audio3a.sh "$PWD" input.wav first.wav --post-nvidia-dpdfnet --dpdfnet-attn-limit-db 12
+# 只在第二级固定回混
+sh scripts/replay_audio3a.sh "$PWD" input.wav second.wav --post-nvidia-dpdfnet --dpdfnet-post-attn-limit-db 12
+# 八麦自适应实验，已包含两级保护
+sh scripts/replay_audio3a.sh "$PWD" input.wav array.wav --protect-array-speech
+```
+
+两个全频开关可以同时使用。输入权重为 `10^(-dB/20)`，12 dB 约 25.1%，20 dB 为 10%。越大允许降噪越强，0 完整通过该级对齐输入，省略或 `inf` 关闭混合。回混无法保证每个频点的最终幅度。固定限制不检查讲话状态，安静时也会混回噪声。每一级只能选一种回混策略。
+
+旧的 `--post-dpdfnet-atten-db` 仍为分频回混，低频固定 4 dB，参数指定高频，0 关闭。不要将它与全频新参数混淆。`--dfnet-atten-lim` 仅适用于另一套 DeepFilterNet3 后端。
+
+`--protect-array-speech` 适用于开 AEC、多通道 WPE 和 `--no-dereverb` 的八麦平均融合，不能选择单麦或 MVDR。在 B+ 上按阵列信号一致性调整第一级回混上限，延长对弱尾音的保护，并保留第二级自适应降噪。该选项是实验配置。详见[回放对照](../../docs/reviews/2026-12-23-505-limits.md)。
+
+复现时给上文的 `replay_505.py` 命令加 `--protect-distant-speech --protect-array-speech --dpdfnet-attn-limit-db 12 --estimate-post-limit-db 6 12 18 24`。前级修改需要重跑全部下游；末级固定回混可用已对齐的 14 和 13 级 PCM 做线性估算，结果键包含 `estimate`，有削波时拒绝估算。不同前级参数使用不同输出目录。

@@ -113,7 +113,7 @@ def compare_protection(before, baseline, candidate):
                 bright_hf_db=change(bright, old_hi, new_hi))
 
 
-def quiet_intervals(pcm, baseline, candidate):
+def raw_quiet_mask(pcm):
     """Use five consecutive low-energy raw windows. A waveform average of
     the eight channels can cancel even a prominent fricative. Average the
     eight powers instead. This is a noise proxy, not a speech annotation.
@@ -124,6 +124,14 @@ def quiet_intervals(pcm, baseline, candidate):
         return None
     quiet = np.convolve((power >= 1e-5).astype(int), np.ones(5), mode="same") == 0
     quiet[:2] = quiet[-2:] = False
+    return quiet
+
+
+def quiet_intervals(pcm, baseline, candidate, quiet=None):
+    if quiet is None:
+        quiet = raw_quiet_mask(pcm)
+    if quiet is None:
+        return None
     a, b = bands(baseline[RATE:-RATE // 2])
     c, d = bands(candidate[RATE:-RATE // 2])
     active = a > 1e-4
@@ -134,7 +142,19 @@ def quiet_intervals(pcm, baseline, candidate):
                 old_high=float(b[quiet].sum()), new_high=float(scale*d[quiet].sum()))
 
 
-def evaluate(root, key, count, session, raw, modes=MODES):
+def estimate_post_limit(before, after, db):
+    """Replay CEVA's full-band blend from aligned stage dumps.
+
+    The inverse STFT and overlap-add are linear. Already rounded PCM16
+    stages introduce a rounding error, and clipped stages are unsuitable.
+    """
+    if any(np.any((v <= -1) | (v >= 32767 / 32768)) for v in (before, after)):
+        raise ValueError("Clipped stage, rerun the C implementation for this limit")
+    weight = 10 ** (-db / 20)
+    return np.rint((before * weight + after * (1 - weight)) * 32768) / 32768
+
+
+def evaluate(root, key, count, session, raw, modes=MODES, post_limits=()):
     def read(mode, stage="out.wav"):
         path = root / mode / key / stage
         x, rate = sf.read(path)
@@ -156,9 +176,16 @@ def evaluate(root, key, count, session, raw, modes=MODES):
     np.testing.assert_array_equal(read("default", "10_smooth_gate.wav"), read("post", "10_smooth_gate.wav"))
     if "improved" in modes:
         np.testing.assert_array_equal(read("post", "10_smooth_gate.wav"), read("improved", "10_smooth_gate.wav"))
-    if "distant" in modes:
-        np.testing.assert_array_equal(read("post", "07_transient_xover.wav"), read("distant", "07_transient_xover.wav"))
+    for mode in modes.keys() & {"distant", "array", "first_limit"}:
+        np.testing.assert_array_equal(read("post", "07_transient_xover.wav"), read(mode, "07_transient_xover.wav"))
+    for mode in ("post", "first_limit"):
+        if mode not in modes or not post_limits:
+            continue
+        before = read(mode, "14_pre_polish.wav")
+        for db in post_limits:
+            signals[f"{mode}_estimate_{db}dB"] = estimate_post_limit(before, signals[mode], db)
     results = {}
+    quiet = None
     for k, x in signals.items():
         row = dict(clips=int(np.sum((x >= 32767 / 32768) | (x <= -1))),
                    rms_dbfs=float(10 * np.log10(np.mean(x * x) + 1e-16)))
@@ -169,9 +196,11 @@ def evaluate(root, key, count, session, raw, modes=MODES):
             row["vs_default"] = compare(signals["default"], x)
         if k == "full":
             row["vs_pre_polish"] = compare(signals["front"], x)
-        if k in ("improved", "distant"):
+        if k in ("improved", "distant", "array", "first_limit") or "_estimate_" in k:
             row["vs_post"] = compare_protection(signals["default"], signals["post"], x)
-            row["raw_quiet"] = quiet_intervals(pcm, signals["post"], x)
+            if quiet is None:
+                quiet = raw_quiet_mask(pcm)
+            row["raw_quiet"] = quiet_intervals(pcm, signals["post"], x, quiet)
         results[k] = row
     return results
 
@@ -188,12 +217,25 @@ def main():
     p.add_argument("--dnsmos", action="store_true")
     p.add_argument("--protect-weak-speech", action="store_true", help="include adaptive second pass")
     p.add_argument("--protect-distant-speech", action="store_true", help="include near-only first pass and adaptive second pass")
+    p.add_argument("--protect-array-speech", action="store_true", help="include eight-mic adaptive recovery")
+    p.add_argument("--dpdfnet-attn-limit-db", type=float, help="add a fixed first pass with normal second pass")
+    p.add_argument("--estimate-post-limit-db", nargs="+", type=float, default=[],
+                   help="estimate second-pass blends on saved B and optional fixed-first-pass stages")
     args = p.parse_args()
+    values = [*args.estimate_post_limit_db]
+    if args.dpdfnet_attn_limit_db is not None:
+        values.append(args.dpdfnet_attn_limit_db)
+    if any(not np.isfinite(db) or db < 0 for db in values):
+        p.error("comparison limits must be finite nonnegative dB values")
     modes = dict(MODES)
     if args.protect_weak_speech:
         modes["improved"] = ["--protect-weak-speech"]
     if args.protect_distant_speech:
         modes["distant"] = ["--protect-distant-speech"]
+    if args.protect_array_speech:
+        modes["array"] = ["--protect-array-speech"]
+    if args.dpdfnet_attn_limit_db is not None:
+        modes["first_limit"] = ["--post-nvidia-dpdfnet", "--dpdfnet-attn-limit-db", str(args.dpdfnet_attn_limit_db)]
     if not args.score_only and not (args.binary and args.worker):
         p.error("pass --binary and --worker for replay")
     inputs = list(inventory(args.raw))
@@ -208,8 +250,14 @@ def main():
         key = f"{i:02}"
         if not args.score_only:
             replay(args, path, key, modes)
-        report[key] = dict(input=str(path.relative_to(args.raw)), sha256=digest, samples=count,
-                           results=evaluate(args.out, key, count, sess, path, modes))
+        if "first_limit" in modes:
+            log = (args.out / "first_limit" / key / "report").read_text(errors="replace")
+            if f"First DPDFNet2 full-band limit {args.dpdfnet_attn_limit_db:.2f} dB" not in log:
+                raise ValueError(f"{key}: first-pass dB setting differs from replay log")
+        results = evaluate(args.out, key, count, sess, path, modes, args.estimate_post_limit_db)
+        if "first_limit" in modes:
+            results["first_limit"]["first_limit_db"] = args.dpdfnet_attn_limit_db
+        report[key] = dict(input=str(path.relative_to(args.raw)), sha256=digest, samples=count, results=results)
         print(key, path.name, count, flush=True)
     (args.out / "paired.json").write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
 

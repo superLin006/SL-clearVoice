@@ -48,11 +48,20 @@ def main():
             ode = read("11_nvidia_ode_raw.wav")
             return out, ode, result.stdout, read
 
-        base_y, _, _, _ = replay(raw)
+        base_y, _, _, read = replay(raw)
+        # Both full-band controls must equal a time-aligned convex blend.
+        # Stage 07/08 retain frame cadence. The final output is compensated.
+        dry, wet = read("07_transient_xover.wav"), read("08_post_ans.wav")
+        for db in (0, 12, 24, np.inf):
+            _, _, _, read = replay(raw, "--dpdfnet-attn-limit-db", str(db))
+            w = 10 ** (-db / 20)
+            want = (1 - w) * wet[960:] + w * dry[:-960]
+            np.testing.assert_allclose(read("08_post_ans.wav")[960:], want, atol=2, rtol=0)
         for options, delay in [
             (["--post-nvidia-dpdfnet"], 2432),
             (["--protect-weak-speech"], 2432),
             (["--protect-distant-speech"], 2432),
+            (["--protect-array-speech"], 2432),
             (["--dev2-v14"], 2688),
             (["--dev2-v14", "--bypass"], 2432),
         ]:
@@ -68,7 +77,9 @@ def main():
                 without, same_ode, _, _ = replay(raw, *options, "--no-post-nvidia-dpdfnet")
                 np.testing.assert_array_equal(before, without)
                 np.testing.assert_array_equal(ode, same_ode)
-            elif "--protect-weak-speech" in options or "--protect-distant-speech" in options:
+            elif options[0].startswith("--protect-"):
+                if "--protect-array-speech" in options:
+                    assert "8-mic adaptive recovery enabled" in log
                 if "--protect-weak-speech" in options:
                     np.testing.assert_array_equal(before, base_y)
                 else:
@@ -80,6 +91,10 @@ def main():
                 assert not np.any(silent)
             else:
                 np.testing.assert_array_equal(before, base_y)
+                for db in (0, 12, 24, np.inf):
+                    got, _, _, _ = replay(raw, *options, "--dpdfnet-post-attn-limit-db", str(db))
+                    w = 10 ** (-db / 20)
+                    np.testing.assert_allclose(got, w*before + (1-w)*y, atol=2, rtol=0)
                 # With equal dry weights at every bin the STFT must reconstruct
                 # a sample-aligned time-domain blend, including the last word.
                 mix, _, _, _ = replay(raw, *options, "--post-dpdfnet-atten-db", "4")
@@ -96,12 +111,21 @@ def main():
             echo, rate = sf.read(args.echo_recording)
             assert rate == sr and echo.shape == (60 * sr, 10)
             assert np.mean(echo[:30 * sr, 8] ** 2) > 0.0001
-            for opt in ("--dev2-mvdr-wpe", "--dev2-v14", "--protect-weak-speech", "--protect-distant-speech"):
+            for opt in ("--dev2-mvdr-wpe", "--dev2-v14", "--protect-weak-speech",
+                        "--protect-distant-speech", "--protect-array-speech"):
                 y, _, _, _ = replay(echo, opt)
                 assert not np.any(y[:30 * sr]), f"{opt} passed far-only echo"
                 assert np.mean((y[30 * sr:] / 32768.) ** 2) > 0.0001, f"{opt} muted double-talk"
 
-        for bad in [["--protect-weak-speech", "--no-post-nvidia-dpdfnet"],
+        for bad in [["--dpdfnet-attn-limit-db", "nan"], ["--dpdfnet-attn-limit-db", "-1"],
+                    ["--dpdfnet-attn-limit-db", "12", "--protect-distant-speech"],
+                    ["--dpdfnet-post-attn-limit-db", "12"],
+                    ["--dpdfnet-post-attn-limit-db", "0", "--protect-weak-speech"],
+                    ["--dpdfnet-post-attn-limit-db", "12", "--post-nvidia-dpdfnet", "--post-dpdfnet-atten-db", "4"],
+                    ["--protect-array-speech", "--no-wpe"], ["--protect-array-speech", "--bypass"],
+                    ["--protect-array-speech", "--dev2-mvdr-wpe"],
+                    ["--protect-array-speech", "--select-mic", "0"],
+                    ["--protect-weak-speech", "--no-post-nvidia-dpdfnet"],
                     ["--protect-weak-speech", "--post-dpdfnet-atten-db", "12"],
                     ["--protect-distant-speech", "--dev2-v14"],
                     ["--dev2-v14", "--protect-weak-speech"],

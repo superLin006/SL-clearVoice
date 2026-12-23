@@ -24,6 +24,7 @@ def main():
     profile.add_argument('--dev2-v14', action='store_true')
     profile.add_argument('--protect-weak-speech', action='store_true')
     profile.add_argument('--protect-distant-speech', action='store_true')
+    profile.add_argument('--protect-array-speech', action='store_true')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         d = Path(tmp)
@@ -65,6 +66,8 @@ while True:
             cmd.append('--protect-weak-speech')
         if args.protect_distant_speech:
             cmd.append('--protect-distant-speech')
+        if args.protect_array_speech:
+            cmd.append('--protect-array-speech')
         arrival = []
         returned = bytearray()
         with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
@@ -100,7 +103,7 @@ while True:
                 if name == 'clean':
                     start = capture[0] * 256 * 2
                     assert start > 0 and pcm == returned[start:start + len(pcm)], 'Recording timelines differ'
-                    if not (args.dev2_v14 or args.protect_weak_speech or args.protect_distant_speech):
+                    if not (args.dev2_v14 or args.protect_weak_speech or args.protect_distant_speech or args.protect_array_speech):
                         assert capture == pcm[::2], 'Identity output changed'
         print('PASS recording start and exact 1 s duration across raw, error and clean')
 

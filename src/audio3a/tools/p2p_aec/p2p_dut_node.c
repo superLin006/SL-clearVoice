@@ -190,7 +190,9 @@ typedef struct {
     bool post_nvidia_dpdfnet;
     bool protect_weak;
     bool protect_distant;
+    bool protect_array;
     float post_dpdfnet_atten_db;
+    float first_limit_db, post_limit_db;
     bool dev2_v14;
     bool mvdr_wpe;
     bool bypass_post_nvidia_agc;
@@ -313,6 +315,7 @@ typedef struct {
     DPDFNetANS polish;
     SpatialDereverb dereverb;
     float last_coherence;
+    float array_support[2];
     NeuralRESANS neural_engine;
     AdaptiveAGC agc;
     AdaptiveAGC post_agc;
@@ -1239,9 +1242,22 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
                     fprintf(stderr, "Failed to open independent post-NVIDIA DPDFNet2 session\n");
                     return -1;
                 }
+                /* CEVA's offline spectrum blend, using the four-hop input
+                 * history for streaming. Equal weights at all frequencies. */
+                if (isfinite(g_cfg.first_limit_db)) {
+                    float db = g_cfg.first_limit_db;
+                    DPDFNetANS_SetBandAttenLimitDB(&st->dpdfnet, db, db, 2000.0f);
+                    printf("[DUT-Main] First DPDFNet2 full-band limit %.2f dB\n", db);
+                }
+                if (isfinite(g_cfg.post_limit_db)) {
+                    float db = g_cfg.post_limit_db;
+                    DPDFNetANS_SetBandAttenLimitDB(&st->polish, db, db, 2000.0f);
+                    printf("[DUT-Main] Second DPDFNet2 full-band limit %.2f dB\n", db);
+                }
                 if (g_cfg.protect_weak) {
                     DPDFNetANS_EnableSpeechProtection(&st->polish);
                     printf("[DUT-Main] Post-ANS weak speech protection enabled\n");
+                    if (g_cfg.protect_array) printf("[DUT-Main] 8-mic adaptive recovery enabled\n");
                 }
                 if (g_cfg.post_dpdfnet_atten_db > 0.0f) {
                     DPDFNetANS_SetBandAttenLimitDB(&st->polish, 4.0f, g_cfg.post_dpdfnet_atten_db, 2000.0f);
@@ -1379,7 +1395,7 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
                    st->wpe.config.num_mics, st->wpe.config.taps, st->wpe.config.delay,
                    st->wpe.config.alpha, st->wpe.config.power_floor);
         } else {
-            if (st->mvdr) return -1;
+            if (st->mvdr || g_cfg.protect_array) return -1;
             fprintf(stderr, "[Warning] Failed to initialize OnlineWpe; disabling WPE.\n");
             st->enable_wpe = false;
         }
@@ -1477,6 +1493,24 @@ static void beam_then_wpe(DUTDspState *st, const int16_t *const channels[8], int
     OnlineWpe_ProcessInt16(&st->wpe, in, out);
 }
 
+/* Power of the mean divided by mean channel power. A short smoothed
+ * difference discounts rumble. Off-axis speech may also be incoherent, so
+ * this adjusts the recovery weight only, never the speech decision. */
+static float array_support(const int16_t ch[MAX_MIC_CHANNELS][P2P_FRAME_SAMPLES]) {
+    double shared = 0.0, total = 0.0;
+    for (int i = 4; i < P2P_FRAME_SAMPLES; ++i) {
+        double sum = 0.0;
+        for (int m = 0; m < 8; ++m) {
+            const int16_t *x = ch[m] + i;
+            double v = x[0] + 2*x[-1] - 2*x[-3] - x[-4];
+            sum += v;
+            total += v*v;
+        }
+        shared += sum*sum;
+    }
+    return (float)(shared / (8.0 * total + 1.0));
+}
+
 static void dut_dsp_process_frame(DUTDspState *st,
                                   int16_t mic_ch[MAX_MIC_CHANNELS][P2P_FRAME_SAMPLES],
                                   const int16_t ref_signal[P2P_FRAME_SAMPLES],
@@ -1519,6 +1553,13 @@ static void dut_dsp_process_frame(DUTDspState *st,
             LinearAEC_ProcessInt16(&st->aec[m], mic_ch[m], ref_delayed, aec_error_ch[m], echo_est_ch[m]);
         }
         stage_dump_write_ch_avg(STAGE_02_LINEAR_AEC, aec_error_ch, st->num_mics);
+
+        if (g_cfg.protect_array) {
+            /* Match the one-frame delay of WPE and one frame of RES. */
+            DPDFNetANS_SetArraySupport(&st->dpdfnet, st->array_support[0]);
+            st->array_support[0] = st->array_support[1];
+            st->array_support[1] = array_support(aec_error_ch);
+        }
 
         /* 1b. Multi-channel Online RLS-WPE dereverberation before spatial fusion.
          *     Runs on all mics even in single-mic mode: the other channels still
@@ -1983,6 +2024,16 @@ static bool parse_gain(const char *text, float *gain) {
     return true;
 }
 
+/* For CEVA semantics, 0 dB selects aligned input and +inf disables mixing. */
+static bool parse_attn_limit(const char *text, float *limit) {
+    char *end;
+    errno = 0;
+    float v = strtof(text, &end);
+    if (errno || end == text || *end || isnan(v) || v < 0.0f) return false;
+    *limit = v;
+    return true;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -2003,6 +2054,7 @@ int main(int argc, char **argv) {
     g_cfg.enable_gtcrn = true;
     g_cfg.ans_backend = ANS_BACKEND_AUTO;
     g_cfg.dfnet_atten_lim = 100.0f;
+    g_cfg.first_limit_db = g_cfg.post_limit_db = INFINITY;
     g_cfg.dfnet_pf_beta = 0.02f;
     g_cfg.dpdfnet_threads = 1;
     g_cfg.enable_dereverb = true;
@@ -2207,7 +2259,9 @@ int main(int argc, char **argv) {
             g_cfg.bypass_post_nvidia_agc = false;
             explicit_nvidia_post_agc = true;
 
-        } else if (strcmp(argv[i], "--protect-distant-speech") == 0) {
+        } else if (strcmp(argv[i], "--protect-distant-speech") == 0 ||
+                   strcmp(argv[i], "--protect-array-speech") == 0) {
+            if (strcmp(argv[i], "--protect-array-speech") == 0) g_cfg.protect_array = true;
             g_cfg.post_nvidia_dpdfnet = true;
             g_cfg.protect_weak = true;
             g_cfg.protect_distant = true;
@@ -2216,6 +2270,15 @@ int main(int argc, char **argv) {
             g_cfg.protect_weak = true;
         } else if (strcmp(argv[i], "--post-nvidia-dpdfnet") == 0) {
             g_cfg.post_nvidia_dpdfnet = true;
+        } else if (strcmp(argv[i], "--dpdfnet-attn-limit-db") == 0 ||
+                   strcmp(argv[i], "--dpdfnet-post-attn-limit-db") == 0) {
+            const char *option = argv[i];
+            float *db = strcmp(option, "--dpdfnet-attn-limit-db") == 0
+                            ? &g_cfg.first_limit_db : &g_cfg.post_limit_db;
+            if (++i >= argc || !parse_attn_limit(argv[i], db)) {
+                fprintf(stderr, "%s requires a nonnegative dB value or inf\n", option);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--post-dpdfnet-atten-db") == 0) {
             if (++i >= argc || !parse_gain(argv[i], &g_cfg.post_dpdfnet_atten_db)) {
                 fprintf(stderr, "--post-dpdfnet-atten-db requires a nonnegative number\n");
@@ -2279,6 +2342,21 @@ int main(int argc, char **argv) {
     if (g_cfg.mvdr_wpe && (num_mics != 8 || selected_mic_idx != -1 ||
                             !g_cfg.enable_wpe || g_cfg.enable_dereverb)) {
         fprintf(stderr, "dev2 MVDR requires eight array microphones, WPE and --no-dereverb\n");
+        return 2;
+    }
+    if (g_cfg.protect_array && (num_mics != 8 || selected_mic_idx != -1 || !g_cfg.enable_aec ||
+        !g_cfg.enable_wpe || g_cfg.mvdr_wpe || g_cfg.enable_dereverb)) {
+        fprintf(stderr, "--protect-array-speech requires 8-mic AEC, multi-channel WPE and --no-dereverb\n");
+        return 2;
+    }
+    if (isfinite(g_cfg.first_limit_db) && (g_cfg.ans_backend != ANS_BACKEND_DPDFNET ||
+        g_cfg.denoise_after_nvidia || g_cfg.protect_distant)) {
+        fprintf(stderr, "--dpdfnet-attn-limit-db requires first-pass DPDFNet2 without distant protection\n");
+        return 2;
+    }
+    if (isfinite(g_cfg.post_limit_db) && (!g_cfg.post_nvidia_dpdfnet ||
+        g_cfg.protect_weak || g_cfg.post_dpdfnet_atten_db > 0.0f)) {
+        fprintf(stderr, "--dpdfnet-post-attn-limit-db requires a second pass without other post blends\n");
         return 2;
     }
     if (g_cfg.protect_weak && (!g_cfg.post_nvidia_dpdfnet || g_cfg.dev2_v14 ||
