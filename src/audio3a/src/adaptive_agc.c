@@ -81,6 +81,15 @@ void AdaptiveAGC_GetDefaultConfig(AGCConfig *config) {
     config->expand_range_db = 0.0f;
     config->expand_ratio = 1.0f;
     config->expand_max_cut_db = 0.0f;
+    config->expand_threshold_db = 0.0f; /* legacy expansion curve */
+    config->smooth_mode = false;
+    config->comp_threshold_db = -20.0f;
+    config->comp_ratio = 1.0f;
+    config->comp_upward_boost_db = 0.0f;
+    config->comp_makeup_db = 0.0f;
+    config->comp_attack_alpha = 0.25f;
+    config->comp_release_alpha = 0.08f;
+    config->comp_upward_knee_db = -20.0f;
 }
 
 int AdaptiveAGC_Init(AdaptiveAGC *agc, const AGCConfig *config, int sample_rate) {
@@ -112,13 +121,24 @@ int AdaptiveAGC_Init(AdaptiveAGC *agc, const AGCConfig *config, int sample_rate)
 
 void AdaptiveAGC_Reset(AdaptiveAGC *agc) {
     if (!agc) return;
-    agc->current_gain = 1.0f;
-    agc->applied_gain = 1.0f;
-    agc->smoothed_rms = 0.001f;
+    float init_gain = (agc->config.smooth_mode && agc->config.silence_standby_gain > 1.0f)
+                          ? agc->config.silence_standby_gain
+                          : 1.0f;
+    if (init_gain > agc->max_gain_linear && agc->max_gain_linear > 0.0f) {
+        init_gain = agc->max_gain_linear;
+    }
+    agc->current_gain = init_gain;
+    agc->smoothed_rms = (agc->config.smooth_mode && init_gain > 1.0f)
+                            ? (agc->config.target_level_rms / init_gain)
+                            : 0.001f;
     agc->expand_env = 0.001f;
     agc->expand_gain = 1.0f;
+    agc->applied_gain = init_gain;
+    agc->comp_gain_smooth = 1.0f;
     agc->noise_floor_rms = 0.0005f;  /* Initial baseline ~ -66 dBFS */
     agc->vad_speech_active = 1;
+    agc->smooth_onset_frames = 0;
+    agc->smooth_silence_frames = 0;
     biquad_reset(&agc->hpf_80hz_stage1);
     biquad_reset(&agc->hpf_80hz_stage2);
     biquad_reset(&agc->presence_eq);
@@ -172,10 +192,9 @@ void AdaptiveAGC_ProcessFloat(
     }
 
     /* 2. Compute Target Gain with Active Speech Tracking & Pause Hold */
-    /* A peak clamp can end well below the sustained controller. Restarting
-     * from the controller would undo that attenuation in one sample. */
     float start_gain = agc->applied_gain;
     float start_expand = agc->expand_gain;
+    float start_comp = agc->comp_gain_smooth;
     float target_gain = agc->current_gain;
 
     /* Gate: must have active VAD AND frame energy above noise floor + min_gate */
@@ -184,8 +203,17 @@ void AdaptiveAGC_ProcessFloat(
 
     if (agc->vad_speech_active && rms > speech_threshold) {
         /* Update active speech RMS envelope:
-         * Fast upward tracking on loud onsets, responsive downward tracking for quiet far-field words. */
-        float rms_alpha = (rms > agc->smoothed_rms) ? 0.40f : 0.15f;
+         * In smooth_mode: Phase 1 (first ~320ms after silence) locks quickly to the
+         * speaker's distance (0.5m-5m) so the first words are full volume; Phase 2
+         * switches to ultra-slow broadcast tracking (zero syllable pumping). */
+        agc->smooth_silence_frames = 0;
+        bool acquiring = (agc->config.smooth_mode && agc->smooth_onset_frames < 20);
+        if (agc->config.smooth_mode && agc->smooth_onset_frames < 1000) {
+            agc->smooth_onset_frames++;
+        }
+        float rms_alpha = agc->config.smooth_mode
+                              ? (acquiring ? 0.30f : ((rms > agc->smoothed_rms) ? 0.03f : 0.015f))
+                              : ((rms > agc->smoothed_rms) ? 0.40f : 0.15f);
         agc->smoothed_rms = (1.0f - rms_alpha) * agc->smoothed_rms + rms_alpha * rms;
 
         /* Speech present: calculate desired gain to hit target level */
@@ -193,11 +221,13 @@ void AdaptiveAGC_ProcessFloat(
         if (target_gain > agc->max_gain_linear) target_gain = agc->max_gain_linear;
         if (target_gain < agc->min_gain_linear) target_gain = agc->min_gain_linear;
 
-        /* Asymmetric smoothing: fast attack down, slow release up */
+        /* Asymmetric smoothing: fast attack down, slow release up (fast both ways during onset lock) */
+        float a_atk = acquiring ? 0.30f : agc->alpha_attack;
+        float a_rel = acquiring ? 0.25f : agc->alpha_release;
         if (target_gain < agc->current_gain) {
-            agc->current_gain += agc->alpha_attack * (target_gain - agc->current_gain);
+            agc->current_gain += a_atk * (target_gain - agc->current_gain);
         } else {
-            agc->current_gain += agc->alpha_release * (target_gain - agc->current_gain);
+            agc->current_gain += a_rel * (target_gain - agc->current_gain);
         }
     } else if (agc->vad_speech_active) {
         /* Brief inter-word pause inside hangover: HOLD gain steady */
@@ -207,13 +237,73 @@ void AdaptiveAGC_ProcessFloat(
     } else {
         /* True long silence or single-talk echo:
          * Relax toward configured standby gain (default 1.0x for deep-black silence post-ANS,
-         * or +8 dB for pre-ANS far-field readiness), while the 2ms guard prevents 1m bursts. */
+         * or +8..+20 dB for far-field readiness after ultra-quiet ODE). */
+        if (agc->config.smooth_mode) {
+            if (agc->smooth_silence_frames < 1000) agc->smooth_silence_frames++;
+            if (agc->smooth_silence_frames >= 60) {
+                agc->smooth_onset_frames = 0; /* Re-arm fast distance lock for next speaker */
+            }
+        }
         float standby_gain = (agc->config.silence_standby_gain > 0.0f) ? agc->config.silence_standby_gain : 1.0f;
         if (standby_gain > agc->max_gain_linear) standby_gain = agc->max_gain_linear;
         if (standby_gain < agc->min_gain_linear) standby_gain = agc->min_gain_linear;
-        agc->current_gain += agc->alpha_release * (standby_gain - agc->current_gain);
-        float ready_rms = fminf(agc->config.target_level_rms * 0.25f, 0.025f);
-        agc->smoothed_rms = 0.90f * agc->smoothed_rms + 0.10f * ready_rms;
+        float rel_alpha = agc->config.smooth_mode ? 0.008f : agc->alpha_release;
+        float env_alpha = agc->config.smooth_mode ? 0.015f : 0.10f;
+        agc->current_gain += rel_alpha * (standby_gain - agc->current_gain);
+        float ready_rms = agc->config.smooth_mode
+                              ? (agc->config.target_level_rms / standby_gain)
+                              : fminf(agc->config.target_level_rms * 0.25f, 0.025f);
+        agc->smoothed_rms = (1.0f - env_alpha) * agc->smoothed_rms + env_alpha * ready_rms;
+    }
+
+    if (agc->config.smooth_mode &&
+        (agc->config.comp_ratio > 1.01f || agc->config.comp_upward_boost_db > 0.01f || agc->config.comp_makeup_db > 0.01f)) {
+        float lvl_rms = rms * agc->current_gain;
+        float in_db = 20.0f * log10f(lvl_rms + 1e-7f);
+        float boost_db = 0.0f;
+        float knee_hi = (agc->config.comp_upward_knee_db < -5.0f) ? agc->config.comp_upward_knee_db : -20.0f;
+        float knee_lo = -44.0f;
+        float knee_mid = 0.5f * (knee_hi + knee_lo);
+        if (agc->config.comp_upward_boost_db > 0.01f) {
+            if (in_db <= knee_lo) {
+                boost_db = 0.0f;
+            } else if (in_db < knee_mid) {
+                boost_db = agc->config.comp_upward_boost_db * (in_db - knee_lo) / (knee_mid - knee_lo);
+            } else if (in_db < knee_hi) {
+                boost_db = agc->config.comp_upward_boost_db * (knee_hi - in_db) / (knee_hi - knee_mid);
+            }
+        }
+        float makeup_db = 0.0f;
+        if (agc->config.comp_makeup_db > 0.01f) {
+            if (in_db <= -40.0f) {
+                makeup_db = 0.0f;
+            } else if (in_db < -34.0f) {
+                makeup_db = agc->config.comp_makeup_db * (in_db + 40.0f) / 6.0f;
+            } else {
+                makeup_db = agc->config.comp_makeup_db;
+            }
+        }
+        float cut_db = 0.0f;
+        float R = agc->config.comp_ratio;
+        if (R > 1.01f) {
+            float over = in_db - agc->config.comp_threshold_db;
+            if (over > -3.0f && over < 3.0f) {
+                float d = over + 3.0f;
+                cut_db = ((1.0f - 1.0f / R) * d * d) / 12.0f;
+            } else if (over >= 3.0f) {
+                cut_db = (1.0f - 1.0f / R) * over;
+            }
+        }
+        float comp_db = boost_db + makeup_db - cut_db;
+        if (comp_db < -12.0f) comp_db = -12.0f;
+        if (comp_db > 8.0f) comp_db = 8.0f;
+        float comp_target = powf(10.0f, comp_db / 20.0f);
+        float a_atk = (agc->config.comp_attack_alpha > 0.0f) ? agc->config.comp_attack_alpha : 0.25f;
+        float a_rel = (agc->config.comp_release_alpha > 0.0f) ? agc->config.comp_release_alpha : 0.08f;
+        float a_c = (comp_target < agc->comp_gain_smooth) ? a_atk : a_rel;
+        agc->comp_gain_smooth += a_c * (comp_target - agc->comp_gain_smooth);
+    } else {
+        agc->comp_gain_smooth = 1.0f;
     }
 
     /* Downward expansion below the speech envelope.
@@ -233,9 +323,11 @@ void AdaptiveAGC_ProcessFloat(
         float ref = agc->expand_env + 1e-9f;
         float rel_db = 20.0f * log10f((rms + 1e-9f) / ref);
 
+        float knee_db = (agc->config.expand_threshold_db > 0.0f) ? agc->config.expand_threshold_db : 1.0f;
         float cut_db = 0.0f;
-        if (rel_db < -1.0f) {
-            float below = fminf(-rel_db, agc->config.expand_range_db);
+        if (rel_db < -knee_db) {
+            float over_db = -rel_db - (agc->config.expand_threshold_db > 0.0f ? knee_db : 0.0f);
+            float below = fminf(over_db, agc->config.expand_range_db);
             cut_db = below * agc->config.expand_ratio;
             if (cut_db > agc->config.expand_max_cut_db) cut_db = agc->config.expand_max_cut_db;
         }
@@ -245,7 +337,11 @@ void AdaptiveAGC_ProcessFloat(
          * choppiness. Attenuate promptly, recover slowly, and never step more
          * than a fraction of the remaining distance in one frame. */
         float target_cut = powf(10.0f, -cut_db / 20.0f);
-        float a = (target_cut < agc->expand_gain) ? 0.15f : 0.04f;
+        /* Fast reopen when a new syllable arrives in knee mode (>2 dB knee),
+         * keeping legacy 0.04f smoothing when knee <= 2 dB. */
+        float a_close = (knee_db > 2.0f) ? 0.18f : 0.15f;
+        float a_open  = (knee_db > 2.0f) ? 0.45f : 0.04f;
+        float a = (target_cut < agc->expand_gain) ? a_close : a_open;
         agc->expand_gain += a * (target_cut - agc->expand_gain);
         /* NOTE: not applied to current_gain here. current_gain is a persistent
          * integrator, so multiplying into it every frame compounds the cut and
@@ -257,7 +353,7 @@ void AdaptiveAGC_ProcessFloat(
      * and clipping vanish while keeping sustained speech loud, warm, and full. */
     float end_gain = agc->current_gain;
     bool fast_clamp = false;
-    if (rms > speech_threshold || frame_peak > 0.02f) {
+    if (!agc->config.smooth_mode && (rms > speech_threshold || frame_peak > 0.02f)) {
         float rms_safe_gain = (agc->config.target_level_rms * 1.45f) / (rms + 1e-6f);
         float peak_safe_gain = 0.65f / (frame_peak + 1e-6f);
         if (rms_safe_gain < agc->min_gain_linear) rms_safe_gain = agc->min_gain_linear;
@@ -277,19 +373,31 @@ void AdaptiveAGC_ProcessFloat(
             agc->current_gain = 0.75f * agc->current_gain + 0.25f * end_gain;
             fast_clamp = true;
         }
+    } else if (agc->config.smooth_mode && frame_peak > 0.02f) {
+        /* Smooth-mode near-field safety guard: never triggers at 3m-5m, but instantly
+         * prevents first-syllable clipping if a close 0.5m talker enters at +20 dB standby. */
+        float peak_cap = 0.82f / (frame_peak + 1e-6f);
+        if (peak_cap < agc->min_gain_linear) peak_cap = agc->min_gain_linear;
+        if (end_gain > peak_cap) {
+            end_gain = peak_cap;
+            agc->current_gain = 0.5f * agc->current_gain + 0.5f * peak_cap;
+            fast_clamp = true;
+        }
     }
 
     /* On sharp onset clamping, ramp down within 2ms (32 samples @ 16kHz) so the first syllable never pops. */
     int ramp_samples = (fast_clamp && end_gain < start_gain && num_samples > 32) ? 32 : num_samples;
     float gain_step = (ramp_samples > 1) ? (end_gain - start_gain) / (ramp_samples - 1) : 0.0f;
     float expand_step = (num_samples > 1) ? (agc->expand_gain - start_expand) / (num_samples - 1) : 0.0f;
+    float comp_step = (num_samples > 1) ? (agc->comp_gain_smooth - start_comp) / (num_samples - 1) : 0.0f;
     agc->applied_gain = end_gain;
 
     /* 3. Sample-by-Sample Gain Interpolation, EQ, and Soft Limiter */
     for (int i = 0; i < num_samples; ++i) {
         float g = i < ramp_samples - 1 ? start_gain + i * gain_step : end_gain;
         float expand = i < num_samples - 1 ? start_expand + i * expand_step : agc->expand_gain;
-        float y = in_audio[i] * g * expand;
+        float comp = i < num_samples - 1 ? start_comp + i * comp_step : agc->comp_gain_smooth;
+        float y = in_audio[i] * g * expand * comp;
 
         /* Equalizer stages: 4th-order 85Hz HPF + Presence EQ (NO 5.5kHz notch!) */
         if (agc->config.enable_eq) {

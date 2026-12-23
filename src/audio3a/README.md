@@ -101,3 +101,32 @@ python tests/check_chain_replay.py /path/to/native/bin/p2p_dut_node --model mode
 该检查用恒等管道替代 NVIDIA，不评价 NVIDIA 效果和速度；质量和 NPU 性能另用板端实测。
 
 本轮验收固定原始DPDF模型 dpdfnet2.onnx（ce35d602…487a9），默认回放脚本使用此文件。AUDIO3A_DPDF_MODEL=/absolute/other.onnx 可显式选择其他图，性能与音质需另验。默认 H64 整链结果见 [2026-11-30 复核](../../docs/reviews/2026-11-30-h64-realtime.md)。
+
+## Audio3A dev2 的可选八麦实验
+
+参考 [505 原录对照与限制](../../docs/reviews/2026-12-23-dev2-505.md)。现有默认 H64 保持不变。以下命令在构建好的 RK3588 包中执行，使用相同原始录音。不要给已经写入前增益的 505 文件重复加增益。
+
+~~~sh
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav A.wav
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav B.wav --post-nvidia-dpdfnet
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav C.wav --dev2-v14 --dump-stages /tmp/v14
+~~~
+
+- `--post-nvidia-dpdfnet` 保留前级 DPDFNet2，在 NVIDIA 和可选末级 AGC 后再运行一次。与 `--denoise-after-nvidia` 互斥。不能共用前级状态。`--post-dpdfnet-atten-db 12` 可在后级混入时间对齐的输入谱，低频权重 −4 dB，高频权重 −12 dB，2 kHz 附近平滑过渡。默认 0 关闭回混。
+- `--dev2-mvdr-wpe` 只改变空间前端。要求八麦阵列，不与单麦选择、旧空间去混响或禁用 WPE 同用。此模式下 03 保存波束输出，04 保存单通道 WPE 输出。
+- `--dev2-v14` 在以上空间前端基础上启用 v14 整套增益及双 DPDFNet2，要求 T32。后加 `--no-post-nvidia-dpdfnet` 可以关闭第二次降噪。实时采集对匹配的新麦使用 10 倍前增益，可显式传 `--mic-pregain` 覆盖。离线默认 1 倍。
+- 同时使用 AEC、WPE 和 DPDFNet2 时，A/B/C 对应补偿 1472/2432/2688 点。11 为 ODE 输出，14 为进入第二次降噪前的信号，13 为其结果，12 为最终输出。11–14 均按原始时间对齐。
+- 主机测试可执行 `python tests/check_dev2.py BIN --model models/dpdfnet/dpdfnet2.onnx` 和 `python tests/check_live_pacing.py BIN --model models/dpdfnet/dpdfnet2.onnx --dev2-v14`。在具有对应架构的 worker、模型和运行库的环境中，按 `python scripts/eval/replay_505.py RAW_DIR NEW_DIR --binary BIN --worker WORKER --model DPDF_ONNX --rknn T32_RKNN --dnsmos` 批量回放。`--score-only` 复核既有分级文件。旧版处理音、单麦副本都不作为输入。
+
+### 505 弱声试听
+
+保留 B 的八麦 WPE、双 DPDFNet2 和 T32 H64。按下列命令选择保护范围，原有参数和默认入口仍可复现。两项均自动启用第二次降噪，不能与 v14、固定频带回混或只在 NVIDIA 后降噪混用。
+
+```sh
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav post.wav --protect-weak-speech
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav distant.wav --protect-distant-speech
+```
+
+- `--protect-weak-speech` 只改第二次降噪。按相邻帧能量、谱峰和模型衰减量回混同一时刻的输入。辅音和微弱高频分别控制。
+- `--protect-distant-speech` 同时保护第一次降噪。近端语音门打开且回放参考不活跃时，使用连续帧的带限自相关和能量判断是否需要少量回混。可能保留远处其他人说话、咳嗽等声音，需按场景试听。
+- [实测与局限](../../docs/reviews/2026-12-23-505-speech.md)。给上述 `replay_505.py` 回放命令追加两个保护参数，可同时复现三个 B 组。复核本次 20 条固定数据用 `python tests/check_505_protection.py NEW_DIR`。其他数据请单独标注时间点。

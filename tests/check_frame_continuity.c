@@ -49,6 +49,32 @@ static void check_agc(void) {
     assert(isfinite(y[0]) && fabsf(y[0] - x[0]) < 1e-6f);
 }
 
+static void check_smooth_agc(void) {
+    AdaptiveAGC agc;
+    AGCConfig cfg;
+    AdaptiveAGC_GetDefaultConfig(&cfg);
+    cfg.smooth_mode = true;
+    cfg.enable_eq = false;
+    cfg.silence_standby_gain = 3.125f;
+    cfg.comp_ratio = 2.5f;
+    cfg.comp_upward_boost_db = 1.5f;
+    AdaptiveAGC_Init(&agc, &cfg, 16000);
+    float x[N], y[N];
+    fill(x, 0.04f);
+    float last = x[0] * cfg.silence_standby_gain;
+    for (int f = 0; f < 90; ++f) {
+        /* Hold the seam constant across acquisition, clamp and release. */
+        x[100] = (f == 25) ? 0.8f : 0.04f;
+        AdaptiveAGC_ProcessFloat(&agc, x, y, N);
+        assert(fabsf(y[0] - last) < 1e-6f);
+        last = y[N - 1];
+    }
+    assert(agc.smooth_onset_frames >= 20);
+    AdaptiveAGC_SetVAD(&agc, 0);
+    for (int f = 0; f < 60; ++f) AdaptiveAGC_ProcessFloat(&agc, x, y, N);
+    assert(agc.smooth_onset_frames == 0);
+}
+
 static void check_crossover(void) {
     TransientCrossover tc;
     TransientCrossover_Init(&tc, 16000, 2200, 5.45f, 0.18f);
@@ -82,6 +108,7 @@ static void check_crossover(void) {
 
 int main(void) {
     check_agc();
+    check_smooth_agc();
     check_crossover();
     puts("PASS: peak clamp, expander, limiter attack and release");
     return 0;
