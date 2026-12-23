@@ -528,6 +528,7 @@ int DPDFNetANS_Init(DPDFNetANS *eng, const char *model_onnx, int num_threads) {
 
     if (num_threads <= 0) num_threads = 1;
     eng->num_threads = num_threads;
+    eng->pre_gain = 1.0f;
 
     for (int n = 0; n < DPDFNET_WIN_LEN; ++n) {
         float s = sinf((float)M_PI * (n + 0.5f) / (float)DPDFNET_WIN_LEN);
@@ -664,6 +665,13 @@ void DPDFNetANS_Reset(DPDFNetANS *eng) {
     dp_fifo_push(eng->out_fifo, &eng->out_w, &eng->out_count, zeros, DPDFNET_HOP_LEN);
 }
 
+void DPDFNetANS_SetPreGain(DPDFNetANS *eng, float pre_gain) {
+    if (!eng || !isfinite(pre_gain)) return;
+    if (pre_gain < 0.25f) pre_gain = 0.25f;
+    if (pre_gain > 8.0f) pre_gain = 8.0f;
+    eng->pre_gain = pre_gain;
+}
+
 void DPDFNetANS_SetNearSpeech(DPDFNetANS *eng, int near_only) {
     if (!eng || !eng->ctx) return;
     eng->ctx->protect_distant = 1;
@@ -701,7 +709,21 @@ void DPDFNetANS_SetBandAttenLimitDB(DPDFNetANS *eng,
 }
 
 static void process_chunk(DPDFNetANS *eng, const float *in_16k, float *out_16k, int n) {
-    dp_fifo_push(eng->in_fifo, &eng->in_w, &eng->in_count, in_16k, n);
+    float scaled_in[256];
+    const float *src = in_16k;
+    if (eng->pre_gain != 1.0f) {
+        for (int i = 0; i < n; ++i) {
+            float v = in_16k[i] * eng->pre_gain;
+            if (v > 0.85f) {
+                v = 0.85f + 0.15f * tanhf((v - 0.85f) / 0.15f);
+            } else if (v < -0.85f) {
+                v = -0.85f + 0.15f * tanhf((v + 0.85f) / 0.15f);
+            }
+            scaled_in[i] = v;
+        }
+        src = scaled_in;
+    }
+    dp_fifo_push(eng->in_fifo, &eng->in_w, &eng->in_count, src, n);
 
     float hop_in[DPDFNET_HOP_LEN];
     float hop_out[DPDFNET_HOP_LEN];
@@ -712,6 +734,12 @@ static void process_chunk(DPDFNetANS *eng, const float *in_16k, float *out_16k, 
     }
 
     dp_fifo_pop(eng->out_fifo, &eng->out_r, &eng->out_count, out_16k, n);
+    if (eng->pre_gain != 1.0f) {
+        float inv_g = 1.0f / eng->pre_gain;
+        for (int i = 0; i < n; ++i) {
+            out_16k[i] *= inv_g;
+        }
+    }
 }
 
 void DPDFNetANS_ProcessFloat(DPDFNetANS *eng, const float *in_16k, float *out_16k, int num_samples) {

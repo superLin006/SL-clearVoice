@@ -132,3 +132,20 @@ sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav distant.wav --protect-dist
 - `--protect-distant-speech` 同时保护第一次降噪：近端语音门打开且回放参考不活跃时，使用连续帧的带限自相关和能量判断是否少量回混。
 - 与全频固定限制开关、`--no-post-nvidia-dpdfnet` 及 `--denoise-after-nvidia` 互斥（不受参数顺序影响）。
 - [实测与局限](../../docs/reviews/2026-12-23-505-speech.md)。**注意**：切换默认前仍需在非 505 的独立数据集及不同输入增益（±6 dB）下复核绝对阈值，并完成 RK3588 板端 CPU 负载与端到端实时延迟测量。
+
+### 实验性：dev2 MVDR 与 v14 平滑链路（含审查修复）
+
+以下开关仅供实验分支对照，暂不建议合入 `main`：
+
+```sh
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav v14.wav --dev2-v14 --dump-stages /tmp/v14
+```
+
+- `--dev2-mvdr-wpe` 启用 35 mm 线阵 MVDR（槽位顺序 `1,0,3,2,5,4,7,6`）+ 单通道 WPE。**使用前须确认实际硬件麦阵几何与通道顺序，并注意远距弱声可能被学入噪声协方差 `rnn`。**
+- `--dev2-v14` 在以上空间前端上启用平滑末级 AGC（`smooth_mode`）、DPDFNet2 前增益 2.5 倍、ODE 输入 3.2 倍与 `dry=0.07`，离线补偿 2688 点。
+- 相对原 `codex/audio3a-bplus-505` 分支的审查修复：
+  - 将 `b->playback` 远端播放侧带标志延后 4–5 帧（对齐 `NeuralRES` 16 ms + 首级 `DPDFNet2` 60 ms = 76 ms 延迟），避免停播后过早打开末级门限。
+  - 修复 `nvidia_bridge_start` 错误路径上未释放 `b->playback` 的内存泄漏。
+  - 修复 `--no-wpe`、`--dereverb`、`--no-post-nvidia-dpdfnet` 与 `--dev2-v14` 组合时的 CLI 参数顺序覆盖问题。
+  - 修复 `adaptive_agc.c` 中 `comp_upward_knee_db <= -44 dBFS` 潜在除零/NaN，并修正 `adaptive_agc.h` 注释区间。
+- 详见 [dev2 505 复核](../../docs/reviews/2026-12-23-dev2-505.md)。主机回归：`python tests/check_dev2.py BIN --model models/dpdfnet/dpdfnet2.onnx` 和 `python tests/check_live_pacing.py BIN --model models/dpdfnet/dpdfnet2.onnx --dev2-v14`。

@@ -36,6 +36,7 @@ typedef struct {
     int   out_count;
 
     int num_threads;
+    float pre_gain;
 } DPDFNetANS;
 
 /*
@@ -45,6 +46,9 @@ typedef struct {
  * Returns 0 on success, negative on error.
  */
 int DPDFNetANS_Init(DPDFNetANS *eng, const char *model_onnx, int num_threads);
+
+/* Static gain before inference with soft limiting and reciprocal output scaling. */
+void DPDFNetANS_SetPreGain(DPDFNetANS *eng, float pre_gain);
 
 /* First pass only. Call before each input block with the near-only decision. */
 void DPDFNetANS_SetNearSpeech(DPDFNetANS *eng, int near_only);

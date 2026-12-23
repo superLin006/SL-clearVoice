@@ -28,7 +28,7 @@ def sha(path):
 def build_core(args):
     names = (
         "audio_buffer fast_fft linear_aec bark_features neural_res_ans adaptive_agc "
-        "transient_crossover spatial_dereverb online_wpe wav_file dpdfnet_ans "
+        "transient_crossover spatial_dereverb online_wpe dev2_mvdr wav_file dpdfnet_ans "
         "celt_lpc denoise kiss_fft pitch rnn rnn_data"
     ).split()
     sources = [

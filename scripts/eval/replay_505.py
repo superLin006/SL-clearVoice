@@ -9,7 +9,7 @@ import subprocess
 import numpy as np
 import soundfile as sf
 
-MODES = {"default": [], "post": ["--post-nvidia-dpdfnet"]}
+MODES = {"default": [], "post": ["--post-nvidia-dpdfnet"], "full": ["--dev2-v14"]}
 RATE = 16000
 FRAME = 640  # 40 ms
 
