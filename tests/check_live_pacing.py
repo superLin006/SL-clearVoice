@@ -20,7 +20,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path)
     parser.add_argument('--model', type=Path, required=True)
-    parser.add_argument('--post-nvidia-dpdfnet', action='store_true')
+    profile = parser.add_mutually_exclusive_group()
+    profile.add_argument('--post-nvidia-dpdfnet', action='store_true')
+    profile.add_argument('--protect-weak-speech', action='store_true')
+    profile.add_argument('--protect-distant-speech', action='store_true')
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         d = Path(tmp)
@@ -58,6 +61,10 @@ while True:
                '--record-err', d / 'error.wav']
         if args.post_nvidia_dpdfnet:
             cmd.append('--post-nvidia-dpdfnet')
+        if args.protect_weak_speech:
+            cmd.append('--protect-weak-speech')
+        if args.protect_distant_speech:
+            cmd.append('--protect-distant-speech')
         arrival = []
         with subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
             try:
@@ -90,7 +97,7 @@ while True:
                     capture = pcm[::20]
                 if name == 'clean':
                     assert capture[0] > 0, 'Recording timelines differ'
-                    if not args.post_nvidia_dpdfnet:
+                    if not (args.post_nvidia_dpdfnet or args.protect_weak_speech or args.protect_distant_speech):
                         assert capture == pcm[::2], 'Recording timelines differ'
         print('PASS recording start and exact 1 s duration across raw, error and clean')
 

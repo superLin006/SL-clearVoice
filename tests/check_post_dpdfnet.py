@@ -69,18 +69,38 @@ def main():
         np.testing.assert_array_equal(y, padded[:len(y)])
         replay(raw[:173], "--post-nvidia-dpdfnet")
 
+        for opt in ("--protect-weak-speech", "--protect-distant-speech"):
+            py, plog, pread = replay(raw, opt)
+            assert "Compensating 2432 samples" in plog
+            assert "weak speech protection enabled" in plog
+            np.testing.assert_array_equal(py, pread("13_post_nvidia_ans.wav"))
+            if opt == "--protect-weak-speech":
+                np.testing.assert_array_equal(pread("14_pre_polish.wav"), base_y)
+            assert not np.array_equal(py, y)
+            silent, _, _ = replay(np.zeros_like(raw), opt)
+            assert not np.any(silent)
+            ppadded, _, _ = replay(np.pad(raw, ((0, 4096), (0, 0))), opt)
+            np.testing.assert_array_equal(py, ppadded[:len(py)])
+            replay(raw[:173], opt)
+
         if args.echo_recording:
             echo, rate = sf.read(args.echo_recording)
             assert rate == sr and echo.shape == (60 * sr, 10)
             assert np.mean(echo[:30 * sr, 8] ** 2) > 0.0001
-            ey, _, _ = replay(echo, "--post-nvidia-dpdfnet")
-            assert not np.any(ey[:30 * sr]), "--post-nvidia-dpdfnet passed far-only echo"
-            assert np.mean((ey[30 * sr:] / 32768.) ** 2) > 0.0001, "muted double-talk"
+            for opt in ("--post-nvidia-dpdfnet", "--protect-weak-speech", "--protect-distant-speech"):
+                ey, _, _ = replay(echo, opt)
+                assert not np.any(ey[:30 * sr]), f"{opt} passed far-only echo"
+                assert np.mean((ey[30 * sr:] / 32768.) ** 2) > 0.0001, f"{opt} muted double-talk"
 
         for bad in [
             ["--dpdfnet-attn-limit-db", "nan"],
             ["--dpdfnet-attn-limit-db", "-1"],
+            ["--dpdfnet-attn-limit-db", "12", "--protect-distant-speech"],
             ["--dpdfnet-post-attn-limit-db", "12"],
+            ["--dpdfnet-post-attn-limit-db", "0", "--protect-weak-speech"],
+            ["--no-post-nvidia-dpdfnet", "--protect-weak-speech"],
+            ["--protect-weak-speech", "--no-post-nvidia-dpdfnet"],
+            ["--protect-weak-speech", "--denoise-after-nvidia"],
             ["--no-post-nvidia-dpdfnet", "--post-nvidia-dpdfnet", "--dpdfnet-post-attn-limit-db", "12"],
             ["--post-nvidia-dpdfnet", "--no-post-nvidia-dpdfnet", "--dpdfnet-post-attn-limit-db", "12"],
             ["--post-nvidia-dpdfnet", "--denoise-after-nvidia"],

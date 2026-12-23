@@ -187,6 +187,8 @@ typedef struct {
     bool offline_pace;
     bool denoise_after_nvidia;
     bool post_nvidia_dpdfnet;
+    bool protect_weak;
+    bool protect_distant;
     float first_limit_db, post_limit_db;
     bool bypass_post_nvidia_agc;
     bool  debug_transient;
@@ -1192,6 +1194,10 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
                     DPDFNetANS_SetBandAttenLimitDB(&st->polish, db, db, 2000.0f);
                     printf("[DUT-Main] Second DPDFNet2 full-band limit %.2f dB\n", db);
                 }
+                if (g_cfg.protect_weak) {
+                    DPDFNetANS_EnableSpeechProtection(&st->polish);
+                    printf("[DUT-Main] Post-ANS weak speech protection enabled\n");
+                }
                 printf("[DUT-Main] Streaming DPDFNet ANS Active (%dT, 10ms FIFO Bridge): %s\n",
                        dpdfnet_threads > 0 ? dpdfnet_threads : 1, dp_path);
             } else {
@@ -1721,6 +1727,8 @@ static void dut_dsp_process_frame(DUTDspState *st,
         DFNet3ANS_ProcessInt16(&st->dfnet3, clean_out, clean_out, P2P_FRAME_SAMPLES);
 #endif
     } else if (st->use_dpdfnet && !g_cfg.denoise_after_nvidia) {
+        if (g_cfg.protect_distant)
+            DPDFNetANS_SetNearSpeech(&st->dpdfnet, st->ref_energy_env < 0.02 && st->hangover_counter > 0);
         DPDFNetANS_ProcessInt16(&st->dpdfnet, clean_out, clean_out, P2P_FRAME_SAMPLES);
     }
 #ifdef AUDIO3A_OPTIONAL_DENOISERS
@@ -2095,6 +2103,13 @@ int main(int argc, char **argv) {
             g_cfg.bypass_post_nvidia_agc = false;
             explicit_nvidia_post_agc = true;
 
+        } else if (strcmp(argv[i], "--protect-distant-speech") == 0) {
+            g_cfg.post_nvidia_dpdfnet = true;
+            g_cfg.protect_weak = true;
+            g_cfg.protect_distant = true;
+        } else if (strcmp(argv[i], "--protect-weak-speech") == 0) {
+            g_cfg.post_nvidia_dpdfnet = true;
+            g_cfg.protect_weak = true;
         } else if (strcmp(argv[i], "--post-nvidia-dpdfnet") == 0) {
             g_cfg.post_nvidia_dpdfnet = true;
         } else if (strcmp(argv[i], "--no-post-nvidia-dpdfnet") == 0) {
@@ -2149,12 +2164,16 @@ int main(int argc, char **argv) {
                    ((g_cfg.mic_channels == 6) ? 4 :
                    (g_cfg.ref_channel >= 0 ? g_cfg.ref_channel : g_cfg.mic_channels));
     if (isfinite(g_cfg.first_limit_db) && (g_cfg.ans_backend != ANS_BACKEND_DPDFNET ||
-        g_cfg.denoise_after_nvidia)) {
-        fprintf(stderr, "--dpdfnet-attn-limit-db requires first-pass DPDFNet2\n");
+        g_cfg.denoise_after_nvidia || g_cfg.protect_distant)) {
+        fprintf(stderr, "--dpdfnet-attn-limit-db requires first-pass DPDFNet2 without distant protection\n");
         return 2;
     }
-    if (isfinite(g_cfg.post_limit_db) && !g_cfg.post_nvidia_dpdfnet) {
-        fprintf(stderr, "--dpdfnet-post-attn-limit-db requires --post-nvidia-dpdfnet\n");
+    if (isfinite(g_cfg.post_limit_db) && (!g_cfg.post_nvidia_dpdfnet || g_cfg.protect_weak)) {
+        fprintf(stderr, "--dpdfnet-post-attn-limit-db requires a second pass without weak-speech protection\n");
+        return 2;
+    }
+    if (g_cfg.protect_weak && !g_cfg.post_nvidia_dpdfnet) {
+        fprintf(stderr, "--protect-weak-speech requires --post-nvidia-dpdfnet (incompatible with --no-post-nvidia-dpdfnet)\n");
         return 2;
     }
     if (g_cfg.post_nvidia_dpdfnet &&
