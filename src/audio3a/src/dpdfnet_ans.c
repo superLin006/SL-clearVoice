@@ -32,6 +32,11 @@ struct DPDFNetOrtCtx {
     float  spec_in[DPDFNET_FREQ_BINS * 2];
     float  spec_e[DPDFNET_FREQ_BINS * 2];
 
+    int use_band_mix;
+    float dry_weight[DPDFNET_FREQ_BINS];
+    float dry_history[DPDFNET_LOOKAHEAD][DPDFNET_FREQ_BINS * 2];
+    int dry_pos;
+
     OrtValue *spec_in_val;
     OrtValue *spec_e_val;
     OrtValue *state_in_val[2];
@@ -366,6 +371,19 @@ static int run_single_hop(DPDFNetANS *eng, const float hop_in[DPDFNET_HOP_LEN], 
     }
     ctx->pong = out_idx;
 
+    /* The enhanced spectrum corresponds to the input four hops ago.
+     * Mixing the current spectrum here creates a second attack 40 ms early. */
+    if (ctx->use_band_mix) {
+        float *dry = ctx->dry_history[ctx->dry_pos];
+        for (int k = 0; k < DPDFNET_FREQ_BINS; ++k) {
+            float w = ctx->dry_weight[k];
+            ctx->spec_e[2*k] = (1.0f - w) * ctx->spec_e[2*k] + w * dry[2*k];
+            ctx->spec_e[2*k+1] = (1.0f - w) * ctx->spec_e[2*k+1] + w * dry[2*k+1];
+        }
+        memcpy(dry, ctx->spec_in, sizeof(ctx->spec_in));
+        ctx->dry_pos = (ctx->dry_pos + 1) % DPDFNET_LOOKAHEAD;
+    }
+
     float syn_time[DPDFNET_WIN_LEN];
     irfft320_inverse(ctx, ctx->spec_e, syn_time);
     for (int i = 0; i < DPDFNET_WIN_LEN; ++i) {
@@ -503,6 +521,8 @@ void DPDFNetANS_Reset(DPDFNetANS *eng) {
         memcpy(ctx->state_buf[1], ctx->state_init, ctx->state_size * sizeof(float));
     }
     ctx->pong = 0;
+    memset(ctx->dry_history, 0, sizeof(ctx->dry_history));
+    ctx->dry_pos = 0;
 
     memset(eng->ana_hist, 0, sizeof(eng->ana_hist));
     memset(eng->ola_buf, 0, sizeof(eng->ola_buf));
@@ -512,6 +532,32 @@ void DPDFNetANS_Reset(DPDFNetANS *eng) {
     /* Pre-fill 1 hop (10ms) of silence so 256-sample P2P cadence never underruns out_fifo */
     float zeros[DPDFNET_HOP_LEN] = {0};
     dp_fifo_push(eng->out_fifo, &eng->out_w, &eng->out_count, zeros, DPDFNET_HOP_LEN);
+}
+
+void DPDFNetANS_SetBandAttenLimitDB(DPDFNetANS *eng,
+                                    float low_max_atten_db,
+                                    float high_max_atten_db,
+                                    float split_hz) {
+    if (!eng || !eng->ctx || !isfinite(low_max_atten_db) ||
+        !isfinite(high_max_atten_db) || !isfinite(split_hz)) return;
+    float low_min = powf(10.0f, -fabsf(low_max_atten_db) / 20.0f);
+    float high_min = powf(10.0f, -fabsf(high_max_atten_db) / 20.0f);
+    float f_lo = split_hz - 400.0f;
+    float f_hi = split_hz + 400.0f;
+    for (int k = 0; k < DPDFNET_FREQ_BINS; ++k) {
+        float freq = (float)k * 50.0f;
+        float t;
+        if (freq <= f_lo) {
+            t = 0.0f;
+        } else if (freq >= f_hi) {
+            t = 1.0f;
+        } else {
+            float u = (freq - f_lo) / 800.0f;
+            t = 0.5f * (1.0f - cosf((float)M_PI * u));
+        }
+        eng->ctx->dry_weight[k] = low_min + t * (high_min - low_min);
+    }
+    eng->ctx->use_band_mix = 1;
 }
 
 static void process_chunk(DPDFNetANS *eng, const float *in_16k, float *out_16k, int n) {

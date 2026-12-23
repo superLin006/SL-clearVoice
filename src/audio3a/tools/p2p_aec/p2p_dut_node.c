@@ -186,6 +186,8 @@ typedef struct {
     char  dump_stages_dir[256];
     bool offline_pace;
     bool denoise_after_nvidia;
+    bool post_nvidia_dpdfnet;
+    float first_limit_db, post_limit_db;
     bool bypass_post_nvidia_agc;
     bool  debug_transient;
     bool  enable_dereverb;
@@ -292,7 +294,7 @@ typedef struct {
         int16_t reference[P2P_FRAME_SAMPLES];
         double mic_energy;
         int near_votes;
-    } echo_history[2];
+    } echo_history[3];
     float vad_hpf_x;
     float vad_hpf_y;
     double near_noise_energy;
@@ -300,6 +302,7 @@ typedef struct {
     double mic_power_env;
     LinearAEC aec[MAX_MIC_CHANNELS];
     OnlineWpe wpe;
+    DPDFNetANS polish;
     SpatialDereverb dereverb;
     float last_coherence;
     NeuralRESANS neural_engine;
@@ -688,6 +691,7 @@ typedef enum {
     STAGE_11_NVIDIA_ODE_RAW,
     STAGE_12_FINAL_OUTPUT,
     STAGE_13_POST_NV_ANS,
+    STAGE_14_PRE_POLISH,
     STAGE_COUNT
 } StageIndex;
 
@@ -712,7 +716,8 @@ static const char *kStageFileNames[STAGE_COUNT] = {
     "10_smooth_gate.wav",
     "11_nvidia_ode_raw.wav",
     "12_final_output.wav",
-    "13_post_nvidia_ans.wav"
+    "13_post_nvidia_ans.wav",
+    "14_pre_polish.wav"
 };
 
 static bool stage_dump_open(const char *dir, const OfflineSink *output, uint32_t nv_delay) {
@@ -722,11 +727,12 @@ static bool stage_dump_open(const char *dir, const OfflineSink *output, uint32_t
         return false;
     }
     for (int i = 0; i < STAGE_COUNT; ++i) {
+        if (i == STAGE_14_PRE_POLISH && !g_cfg.post_nvidia_dpdfnet) continue;
         char path[512];
         snprintf(path, sizeof(path), "%s/%s", dir, kStageFileNames[i]);
         /* 00..10 expose the raw frame cadence for gain diagnostics.
          * NVIDIA and final dumps are aligned to their respective delays. */
-        uint32_t skip = i == STAGE_11_NVIDIA_ODE_RAW ? nv_delay :
+        uint32_t skip = (i == STAGE_11_NVIDIA_ODE_RAW || i == STAGE_14_PRE_POLISH) ? nv_delay :
                         (i >= STAGE_12_FINAL_OUTPUT ? output->skip : 0);
         g_stage_dump.files[i] = (OfflineSink){
             WavFile_OpenWrite(path, 1, P2P_SAMPLE_RATE), skip, output->remaining
@@ -789,12 +795,17 @@ static void apply_nvidia_post_leveling(NvidiaBridge *b, int16_t *pcm, int count)
     AdaptiveAGC_ProcessInt16(&b->post_nv_agc, pcm, pcm, count);
 }
 
-static void process_nvidia_output(NvidiaBridge *b,int16_t *pcm,int count) {
-    if(b->post_denoiser) {
-        DPDFNetANS_ProcessInt16(b->post_denoiser,pcm,pcm,count);
-        stage_dump_write(STAGE_13_POST_NV_ANS,pcm,count);
+static void process_nvidia_output(NvidiaBridge *b, int16_t *pcm, int count) {
+    if (g_cfg.denoise_after_nvidia) {
+        DPDFNetANS_ProcessInt16(b->post_denoiser, pcm, pcm, count);
+        stage_dump_write(STAGE_13_POST_NV_ANS, pcm, count);
     }
-    if(!g_cfg.bypass_post_nvidia_agc) apply_nvidia_post_leveling(b,pcm,count);
+    if (!g_cfg.bypass_post_nvidia_agc) apply_nvidia_post_leveling(b, pcm, count);
+    if (g_cfg.post_nvidia_dpdfnet) {
+        stage_dump_write(STAGE_14_PRE_POLISH, pcm, count);
+        DPDFNetANS_ProcessInt16(b->post_denoiser, pcm, pcm, count);
+        stage_dump_write(STAGE_13_POST_NV_ANS, pcm, count);
+    }
     /* Measure availability relative to the first saved sample in the block. */
     if (b->input_clock_ms > 0 && b->out_wav && b->out_wav->remaining &&
         b->out_wav->skip < (uint32_t)count) {
@@ -1064,7 +1075,7 @@ static void nvidia_bridge_stop(NvidiaBridge *b) {
         qsort(b->lag_ms,n,sizeof(double),cmp_lag);
         fprintf(stderr,"{\"output_samples\":%llu,\"availability_p95_ms\":%.3f,\"availability_max_ms\":%.3f,\"order\":\"%s\"}\n",
             (unsigned long long)b->out_wav->file->total_samples_per_channel,b->lag_ms[(size_t)(.95*(n-1))],b->max_lag_ms,
-            b->post_denoiser?"nvidia-dpdf":"dpdf-nvidia");
+            g_cfg.post_nvidia_dpdfnet ? "dpdf-nvidia-dpdf" : (b->post_denoiser ? "nvidia-dpdf" : "dpdf-nvidia"));
     }
     b->running = false;
 }
@@ -1165,6 +1176,22 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
         if (resolve_dpdfnet_model_path(dpdfnet_model_override, dp_path, sizeof(dp_path))) {
             if (DPDFNetANS_Init(&st->dpdfnet, dp_path, dpdfnet_threads) == 0) {
                 st->use_dpdfnet = true;
+                if (g_cfg.post_nvidia_dpdfnet && DPDFNetANS_Init(&st->polish, dp_path, 1) != 0) {
+                    fprintf(stderr, "Failed to open independent post-NVIDIA DPDFNet2 session\n");
+                    return -1;
+                }
+                /* CEVA's offline spectrum blend, using the four-hop input
+                 * history for streaming. Equal weights at all frequencies. */
+                if (isfinite(g_cfg.first_limit_db)) {
+                    float db = g_cfg.first_limit_db;
+                    DPDFNetANS_SetBandAttenLimitDB(&st->dpdfnet, db, db, 2000.0f);
+                    printf("[DUT-Main] First DPDFNet2 full-band limit %.2f dB\n", db);
+                }
+                if (isfinite(g_cfg.post_limit_db)) {
+                    float db = g_cfg.post_limit_db;
+                    DPDFNetANS_SetBandAttenLimitDB(&st->polish, db, db, 2000.0f);
+                    printf("[DUT-Main] Second DPDFNet2 full-band limit %.2f dB\n", db);
+                }
                 printf("[DUT-Main] Streaming DPDFNet ANS Active (%dT, 10ms FIFO Bridge): %s\n",
                        dpdfnet_threads > 0 ? dpdfnet_threads : 1, dp_path);
             } else {
@@ -1320,6 +1347,7 @@ static int dut_dsp_init(DUTDspState *st, int num_mics, int selected_mic_idx,
 }
 
 static void dut_dsp_destroy(DUTDspState *st) {
+    DPDFNetANS_Destroy(&st->polish);
     if (st->enable_wpe) {
         OnlineWpe_Destroy(&st->wpe);
         st->enable_wpe = false;
@@ -1485,6 +1513,7 @@ static void dut_dsp_process_frame(DUTDspState *st,
                 ++near_votes;
         }
         int delay = spatial_delay_frames(st);
+        if (delay > 3) delay = 3;
         for (int k = 0; k < delay; ++k) {
             int16_t prev[P2P_FRAME_SAMPLES];
             memcpy(prev, st->echo_history[k].estimate, sizeof(prev));
@@ -1831,6 +1860,15 @@ static bool parse_gain(const char *text, float *gain) {
     return true;
 }
 
+static bool parse_attn_limit(const char *text, float *limit) {
+    char *end;
+    errno = 0;
+    float v = strtof(text, &end);
+    if (errno || end == text || *end || isnan(v) || v < 0.0f) return false;
+    *limit = v;
+    return true;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
@@ -1851,6 +1889,7 @@ int main(int argc, char **argv) {
     g_cfg.enable_gtcrn = true;
     g_cfg.ans_backend = ANS_BACKEND_AUTO;
     g_cfg.dfnet_atten_lim = 100.0f;
+    g_cfg.first_limit_db = g_cfg.post_limit_db = INFINITY;
     g_cfg.dfnet_pf_beta = 0.02f;
     g_cfg.dpdfnet_threads = 1;
     g_cfg.enable_dereverb = true;
@@ -1873,6 +1912,7 @@ int main(int argc, char **argv) {
     int custom_gain_count = 0;
     bool explicit_gain_override = false;
     bool explicit_nvidia_post_agc = false;
+    bool explicit_no_post_dpdfnet = false;
     int selected_mic_idx = -1; /* -1: all mics array fusion; >=0: test specific single mic */
 
     const char *raw_multi_path = NULL;
@@ -2055,6 +2095,20 @@ int main(int argc, char **argv) {
             g_cfg.bypass_post_nvidia_agc = false;
             explicit_nvidia_post_agc = true;
 
+        } else if (strcmp(argv[i], "--post-nvidia-dpdfnet") == 0) {
+            g_cfg.post_nvidia_dpdfnet = true;
+        } else if (strcmp(argv[i], "--no-post-nvidia-dpdfnet") == 0) {
+            g_cfg.post_nvidia_dpdfnet = false;
+            explicit_no_post_dpdfnet = true;
+        } else if (strcmp(argv[i], "--dpdfnet-attn-limit-db") == 0 ||
+                   strcmp(argv[i], "--dpdfnet-post-attn-limit-db") == 0) {
+            const char *option = argv[i];
+            float *db = strcmp(option, "--dpdfnet-attn-limit-db") == 0
+                            ? &g_cfg.first_limit_db : &g_cfg.post_limit_db;
+            if (++i >= argc || !parse_attn_limit(argv[i], db)) {
+                fprintf(stderr, "%s requires a nonnegative dB value or inf\n", option);
+                return 2;
+            }
         } else if (strcmp(argv[i], "--denoise-after-nvidia") == 0) {
             g_cfg.denoise_after_nvidia = true;
         } else if (strcmp(argv[i], "--offline-wav") == 0 && i + 2 < argc) {
@@ -2065,6 +2119,7 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (explicit_no_post_dpdfnet) g_cfg.post_nvidia_dpdfnet = false;
     if (g_cfg.nvidia_frames != 16 && g_cfg.nvidia_frames != 32) {
         fprintf(stderr, "--nvidia-frames must be 16 or 32\n");
         return 2;
@@ -2093,6 +2148,20 @@ int main(int argc, char **argv) {
     int num_mics = (g_cfg.mic_channels == 10) ? 8 :
                    ((g_cfg.mic_channels == 6) ? 4 :
                    (g_cfg.ref_channel >= 0 ? g_cfg.ref_channel : g_cfg.mic_channels));
+    if (isfinite(g_cfg.first_limit_db) && (g_cfg.ans_backend != ANS_BACKEND_DPDFNET ||
+        g_cfg.denoise_after_nvidia)) {
+        fprintf(stderr, "--dpdfnet-attn-limit-db requires first-pass DPDFNet2\n");
+        return 2;
+    }
+    if (isfinite(g_cfg.post_limit_db) && !g_cfg.post_nvidia_dpdfnet) {
+        fprintf(stderr, "--dpdfnet-post-attn-limit-db requires --post-nvidia-dpdfnet\n");
+        return 2;
+    }
+    if (g_cfg.post_nvidia_dpdfnet &&
+        (!g_cfg.enable_nvidia || g_cfg.ans_backend != ANS_BACKEND_DPDFNET || g_cfg.denoise_after_nvidia)) {
+        fprintf(stderr, "--post-nvidia-dpdfnet requires --nvidia --ans dpdfnet, incompatible with --denoise-after-nvidia\n");
+        return 2;
+    }
     bool has_custom_gains = custom_gain_count > 0;
     if (has_custom_gains && custom_gain_count != num_mics) {
         fprintf(stderr, "Expected one gain per microphone (%d values)\n", num_mics);
@@ -2111,6 +2180,7 @@ int main(int argc, char **argv) {
 
     printf("==============================================================\n");
     printf("  P2P AI Echo Cancellation DUT Node (RK3588 %d-Mic Array)\n", num_mics);
+    printf("  DPDFNet2 polish:   %s\n", g_cfg.post_nvidia_dpdfnet ? "on" : "off");
     printf("  Microphone Array:  %d Mics\n", num_mics);
     printf("  Ref Channel:       %s (Ch%d)\n", (g_cfg.ref_channel >= 0) ? "Hardware Loopback" : "Network Stream", g_cfg.ref_channel);
     printf("  AEC Mode:          %s\n", g_cfg.enable_aec ? "[ENABLED] (Multi-AEC + Neural RES)" : "[BYPASS]");
@@ -2166,6 +2236,8 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    DPDFNetANS *post_denoiser = g_cfg.post_nvidia_dpdfnet ? &dsp.polish :
+                                (g_cfg.denoise_after_nvidia ? &dsp.dpdfnet : NULL);
     /* Optional Offline Multi-Channel WAV Mode (shares identical DSP pipeline with live P2P) */
     if(g_cfg.ans_backend==ANS_BACKEND_DPDFNET && !dsp.use_dpdfnet) {
         fprintf(stderr,"Required DPDFNet backend unavailable\n"); dut_dsp_destroy(&dsp);return 1;
@@ -2195,9 +2267,11 @@ int main(int argc, char **argv) {
         /* WPE, spatial synthesis and NeuralRES each introduce one hop.
          * DPDFNet2: one FIFO hop, one STFT hop and four model hops. */
         uint32_t front_delay = (spatial_delay_frames(&dsp) + dsp.enable_aec) * P2P_FRAME_SAMPLES;
-        uint32_t ans_delay = dsp.use_dpdfnet ? 6 * DPDFNET_HOP_LEN :
+        uint32_t ans_delay = dsp.use_dpdfnet ? DPDFNET_DELAY_SAMPLES :
                              (dsp.neural_engine.config.enable_neural_ans ? 320 : 0);
-        uint32_t total_delay = front_delay + ans_delay;
+        uint32_t nv_delay = front_delay + (g_cfg.denoise_after_nvidia ? 0 : ans_delay);
+        uint32_t total_delay = front_delay + ans_delay +
+                               (g_cfg.post_nvidia_dpdfnet ? DPDFNET_DELAY_SAMPLES : 0);
         OfflineSink output = {out_wav, total_delay, source_samples};
         printf("[DUT-Offline] Compensating %u samples of pipeline delay\n", total_delay);
         int in_ch = in_wav->channels;
@@ -2209,8 +2283,7 @@ int main(int argc, char **argv) {
         float gain_tbl[MAX_MIC_CHANNELS];
         init_mic_gains(gain_tbl, num_mics, has_custom_gains, custom_gains);
         if (g_cfg.dump_stages_dir[0] != '\0') {
-            stage_dump_open(g_cfg.dump_stages_dir, &output,
-                            g_cfg.denoise_after_nvidia ? front_delay : total_delay);
+            stage_dump_open(g_cfg.dump_stages_dir, &output, nv_delay);
         }
 
         if (g_cfg.enable_nvidia) {
@@ -2223,7 +2296,7 @@ int main(int argc, char **argv) {
                 if (!nvidia_bridge_start(&g_nv_bridge, nv_model, nv_bin,
                                     g_cfg.nvidia_core_mask, g_cfg.nvidia_dry_gain,
                                     true, -1, NULL, &output,
-                                    g_cfg.denoise_after_nvidia ? &dsp.dpdfnet : NULL)) return 1;
+                                    post_denoiser)) return 1;
             }
         }
 
@@ -2449,7 +2522,7 @@ int main(int argc, char **argv) {
             if (!nvidia_bridge_start(&g_nv_bridge, nv_model, nv_bin,
                                 g_cfg.nvidia_core_mask, g_cfg.nvidia_dry_gain,
                                 false, send_sock, fp_record_clean, NULL,
-                                g_cfg.denoise_after_nvidia ? &dsp.dpdfnet : NULL)) return 1;
+                                post_denoiser)) return 1;
         }
     }
 

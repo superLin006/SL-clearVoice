@@ -11,6 +11,8 @@ extern "C" {
 #define DPDFNET_WIN_LEN     320   /* 20 ms STFT window */
 #define DPDFNET_HOP_LEN     160   /* 10 ms STFT hop */
 #define DPDFNET_FREQ_BINS   161   /* WIN_LEN / 2 + 1 */
+#define DPDFNET_LOOKAHEAD   4     /* DPDFNet2 model hops, separate from STFT and FIFO */
+#define DPDFNET_DELAY_SAMPLES ((DPDFNET_LOOKAHEAD + 2) * DPDFNET_HOP_LEN)
 #define DPDFNET_FIFO_CAP    1024  /* Power-of-2 ring FIFO (> 160 + 256) */
 
 typedef struct DPDFNetOrtCtx DPDFNetOrtCtx;
@@ -43,6 +45,11 @@ typedef struct {
  * Returns 0 on success, negative on error.
  */
 int DPDFNetANS_Init(DPDFNetANS *eng, const char *model_onnx, int num_threads);
+
+/* Configure before streaming. Blend with the time-aligned input spectrum.
+ * Limits specify dry weights in dB, not a guarantee on the mixed magnitude. */
+void DPDFNetANS_SetBandAttenLimitDB(DPDFNetANS *eng, float low_max_atten_db,
+                                    float high_max_atten_db, float split_hz);
 
 /* Reset STFT history, ONNX state buffer, and 10ms FIFO prefill without reloading model. */
 void DPDFNetANS_Reset(DPDFNetANS *eng);
