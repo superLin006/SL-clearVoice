@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -865,8 +866,12 @@ static void* nvidia_online_reader_thread(void *arg) {
      * Pace only the live return stream, on the reader thread. Use absolute
      * deadlines to avoid accumulating scheduler jitter. */
     const double period = 1000.0 * P2P_FRAME_SAMPLES / P2P_SAMPLE_RATE;
-    double next_send = 0.0;
+    /* H64 ends every other burst on a half packet. The post-filter's
+     * own FIFO accepts any sample count, but AGC needs a complete frame. */
+    const bool stream_post = g_cfg.post_nvidia_dpdfnet && g_cfg.bypass_post_nvidia_agc;
+    double next_send = 0.0, last_send = 0.0;
     while (b->running) {
+        int processed = 0;
         size_t needed = sizeof(frame);
         uint8_t *ptr = (uint8_t*)frame;
         while (needed > 0 && b->running) {
@@ -878,10 +883,17 @@ static void* nvidia_online_reader_thread(void *arg) {
             }
             ptr += r;
             needed -= (size_t)r;
+            /* Process the available prefix while the next NPU block runs.
+             * Never record or transmit a partial packet. */
+            int available = (int)((sizeof(frame) - needed) / sizeof(frame[0]));
+            if (stream_post && needed && available > processed) {
+                process_nvidia_output(b, frame + processed, available - processed);
+                processed = available;
+            }
         }
         if (!b->running) break;
 
-        process_nvidia_output(b, frame, P2P_FRAME_SAMPLES);
+        process_nvidia_output(b, frame + processed, P2P_FRAME_SAMPLES - processed);
 
         if (b->fp_record_clean) {
             uint32_t count = recording_count(b->output_samples - P2P_FRAME_SAMPLES);
@@ -899,8 +911,14 @@ static void* nvidia_online_reader_thread(void *arg) {
         if (b->send_sock >= 0 && snapshot_peer(&peer, &timestamp)) {
             return_pkt.timestamp_ms = timestamp;
             double now = monotonic_ms();
-            if (next_send < now - period / 2) next_send = now;
-            if (next_send > now) pace_to(next_send);
+            /* Keep the nominal phase across temporary stalls. Allow at most
+             * two frames of catch-up, at most 2 ms per packet. A sustained
+             * interruption starts a new clock instead of sending a burst. */
+            /* Leave a quarter frame for variation in post-filter hop count. */
+            if (!next_send || now - next_send > 2 * period)
+                next_send = now + (stream_post ? period / 4 : 0);
+            double due = fmax(next_send, last_send + period * 7.0 / 8.0);
+            if (due > now) pace_to(due);
             next_send += period;
             return_pkt.seq = ++b->out_seq;
             return_pkt.flags = g_cfg.enable_aec ? 1 : 0;
@@ -908,6 +926,8 @@ static void* nvidia_online_reader_thread(void *arg) {
 
             sendto(b->send_sock, &return_pkt, sizeof(return_pkt), 0,
                    (struct sockaddr*)&peer, sizeof(peer));
+
+            last_send = monotonic_ms();
 
             if (b->out_seq % 50 == 0) {
                 char ip[INET_ADDRSTRLEN];
@@ -989,7 +1009,15 @@ static bool nvidia_bridge_start(NvidiaBridge *b, const char *model_path, const c
     b->post_nv_agc.smoothed_rms = nv_agc_cfg.target_level_rms / kNvidiaPostInitGainLinear;
 
     int pipe_to[2], pipe_from[2];
-    if (pipe(pipe_to) != 0 || pipe(pipe_from) != 0) {
+    /* Capture and playback helpers may be spawned after this bridge.
+     * They must not hold the worker input open while we drain it at EOF. */
+    if (pipe2(pipe_to, O_CLOEXEC) != 0) {
+        perror("NVIDIA input pipe");
+        return false;
+    }
+    if (pipe2(pipe_from, O_CLOEXEC) != 0) {
+        close(pipe_to[0]);
+        close(pipe_to[1]);
         fprintf(stderr, "[Error] Failed to create pipes for Nvidia bridge: %s\n", strerror(errno));
         return false;
     }
@@ -2421,52 +2449,9 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    /* 5. Open Audio Pipes:
-     * CRITICAL for rockchip_multi Software Digital Loopback Mode 14:
-     * arecord (capture DMA + loopback tap) MUST open and start streaming BEFORE aplay,
-     * otherwise aplay advances the loopback TX FIFO while capture isn't reading, shifting
-     * Ch8/9 behind Ch0~7 by 600~900ms and breaking LinearAEC causal alignment!
-     */
-    char mic_cmd[256];
-    snprintf(mic_cmd, sizeof(mic_cmd),
-             "arecord -D %s --period-size=256 --buffer-size=8192 -r 16000 -c %d -f S16_LE -t raw 2>/dev/null",
-             g_cfg.mic_device, g_cfg.mic_channels);
-    g_mic_pipe = popen(mic_cmd, "r");
-
-    if (g_mic_pipe) {
-        int16_t warmup_mic[P2P_FRAME_SAMPLES * MAX_MIC_CHANNELS];
-        for (int w = 0; w < 6; ++w) {
-            size_t got = fread(warmup_mic, sizeof(int16_t), P2P_FRAME_SAMPLES * g_cfg.mic_channels, g_mic_pipe);
-            if (got == 0) break;
-        }
-    }
-
-    /* Use an 8192-sample playback ring with 2048-sample (128ms) start_threshold (-R 128000):
-     * gives ~380ms headroom above the steady-state 2048-sample fill so rockchip-i2s-tdm
-     * neither wraps/repeats 2048-sample DMA blocks in Ch8 nor hits high latency. */
-    char spk_cmd[256];
-    snprintf(spk_cmd, sizeof(spk_cmd),
-             "aplay -D %s --period-size=256 --buffer-size=8192 -R 128000 -r 16000 -c 2 -f S16_LE -t raw 2>/dev/null",
-             g_cfg.spk_device);
-    g_spk_pipe = popen(spk_cmd, "w");
-
-    /* Pre-fill aplay buffer with 8 frames (2048 stereo samples = 128ms) of silence to match -R 128000 */
-    if (g_spk_pipe) {
-        int16_t zero_spk[P2P_FRAME_SAMPLES * 2] = {0};
-        for (int p = 0; p < 8; ++p) {
-            fwrite(zero_spk, sizeof(int16_t), P2P_FRAME_SAMPLES * 2, g_spk_pipe);
-        }
-        fflush(g_spk_pipe);
-    }
-
-    net_fifo_init(&g_net_fifo);
-    pthread_t spk_tid;
-    if (pthread_create(&spk_tid, NULL, spk_thread_func, NULL) != 0) {
-        fprintf(stderr, "Cannot start playback thread\n");
-        return 1;
-    }
-
-    int send_sock = socket(AF_INET, SOCK_DGRAM, 0);
+    /* Launch the worker before capture. Model loading and its first zero
+     * inference can run during the existing six-frame device warmup. */
+    int send_sock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (send_sock < 0) { perror("UDP sender"); return 1; }
 
     FILE *fp_inject = NULL;
@@ -2543,6 +2528,51 @@ int main(int argc, char **argv) {
                                 false, send_sock, fp_record_clean, NULL,
                                 post_denoiser)) return 1;
         }
+    }
+
+    /* 5. Open Audio Pipes:
+     * CRITICAL for rockchip_multi Software Digital Loopback Mode 14:
+     * arecord (capture DMA + loopback tap) MUST open and start streaming BEFORE aplay,
+     * otherwise aplay advances the loopback TX FIFO while capture isn't reading, shifting
+     * Ch8/9 behind Ch0~7 by 600~900ms and breaking LinearAEC causal alignment!
+     */
+    char mic_cmd[256];
+    snprintf(mic_cmd, sizeof(mic_cmd),
+             "arecord -D %s --period-size=256 --buffer-size=8192 -r 16000 -c %d -f S16_LE -t raw 2>/dev/null",
+             g_cfg.mic_device, g_cfg.mic_channels);
+    g_mic_pipe = popen(mic_cmd, "r");
+
+    if (g_mic_pipe) {
+        int16_t warmup_mic[P2P_FRAME_SAMPLES * MAX_MIC_CHANNELS];
+        for (int w = 0; w < 6; ++w) {
+            size_t got = fread(warmup_mic, sizeof(int16_t), P2P_FRAME_SAMPLES * g_cfg.mic_channels, g_mic_pipe);
+            if (got == 0) break;
+        }
+    }
+
+    /* Use an 8192-sample playback ring with 2048-sample (128ms) start_threshold (-R 128000):
+     * gives ~380ms headroom above the steady-state 2048-sample fill so rockchip-i2s-tdm
+     * neither wraps/repeats 2048-sample DMA blocks in Ch8 nor hits high latency. */
+    char spk_cmd[256];
+    snprintf(spk_cmd, sizeof(spk_cmd),
+             "aplay -D %s --period-size=256 --buffer-size=8192 -R 128000 -r 16000 -c 2 -f S16_LE -t raw 2>/dev/null",
+             g_cfg.spk_device);
+    g_spk_pipe = popen(spk_cmd, "w");
+
+    /* Pre-fill aplay buffer with 8 frames (2048 stereo samples = 128ms) of silence to match -R 128000 */
+    if (g_spk_pipe) {
+        int16_t zero_spk[P2P_FRAME_SAMPLES * 2] = {0};
+        for (int p = 0; p < 8; ++p) {
+            fwrite(zero_spk, sizeof(int16_t), P2P_FRAME_SAMPLES * 2, g_spk_pipe);
+        }
+        fflush(g_spk_pipe);
+    }
+
+    net_fifo_init(&g_net_fifo);
+    pthread_t spk_tid;
+    if (pthread_create(&spk_tid, NULL, spk_thread_func, NULL) != 0) {
+        fprintf(stderr, "Cannot start playback thread\n");
+        return 1;
     }
 
     printf("[DUT-Main] Audio loop running! (Press Ctrl+C to terminate)\n");
@@ -2729,10 +2759,12 @@ int main(int argc, char **argv) {
 
     printf("\n[DUT] Shutting down...\n");
     g_running = false;
-    pthread_join(spk_tid, NULL);
+    /* Close the worker input now. Waiting for the far-end receive timeout
+     * first would leave the final partial T32 block stalled in read_pcm. */
     if (g_cfg.enable_nvidia) {
         nvidia_bridge_stop(&g_nv_bridge);
     }
+    pthread_join(spk_tid, NULL);
 
     dut_dsp_destroy(&dsp);
     if (fp_inject) fclose(fp_inject);
