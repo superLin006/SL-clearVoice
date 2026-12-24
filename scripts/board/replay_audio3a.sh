@@ -6,7 +6,7 @@ if [ "$#" -eq 2 ] && [ "$2" = "--verify-only" ]; then
     exit 0
 fi
 if [ "$#" -lt 3 ]; then
-    echo "Usage: replay_audio3a.sh BUNDLE --verify-only | BUNDLE INPUT.wav OUTPUT.wav [--pace] [--denoise-after-nvidia] [--mic-pregain GAIN] [--dump-stages DIR]" >&2
+    echo "Usage: replay_audio3a.sh BUNDLE --verify-only | BUNDLE INPUT.wav OUTPUT.wav [--pace] [--denoise-after-nvidia | --post-nvidia-dpdfnet] [--dpdfnet-attn-limit-db DB] [--dpdfnet-post-attn-limit-db DB] [--mic-pregain GAIN] [--dump-stages DIR]" >&2
     exit 2
 fi
 bundle=$1

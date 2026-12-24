@@ -101,3 +101,20 @@ python tests/check_chain_replay.py /path/to/native/bin/p2p_dut_node --model mode
 该检查用恒等管道替代 NVIDIA，不评价 NVIDIA 效果和速度；质量和 NPU 性能另用板端实测。
 
 本轮验收固定原始DPDF模型 dpdfnet2.onnx（ce35d602…487a9），默认回放脚本使用此文件。AUDIO3A_DPDF_MODEL=/absolute/other.onnx 可显式选择其他图，性能与音质需另验。默认 H64 整链结果见 [2026-11-30 复核](../../docs/reviews/2026-11-30-h64-realtime.md)。
+
+## 可选二次 DPDFNet2 与 CEVA 全频衰减限制
+
+默认 H64 参数不变。以下开关均为显式启用，用于对照实验：
+
+```sh
+# 启用独立 session 的二次 DPDFNet2
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav post.wav --post-nvidia-dpdfnet --dump-stages /tmp/post
+# 第一级 / 第二级全频衰减限制（CEVA 语义：干声权重 = 10^(-dB/20)）
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav first.wav --post-nvidia-dpdfnet --dpdfnet-attn-limit-db 12
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav second.wav --post-nvidia-dpdfnet --dpdfnet-post-attn-limit-db 12
+```
+
+- `--post-nvidia-dpdfnet` 在 NVIDIA 和可选末级 AGC 后再运行一次独立 DPDFNet2 session（不与前级共享状态），与 `--denoise-after-nvidia` 互斥；可用 `--no-post-nvidia-dpdfnet` 显式关闭（不受参数顺序影响）。
+- `--dpdfnet-attn-limit-db` 与 `--dpdfnet-post-attn-limit-db` 复用模型四跳输入谱历史对齐混合，权重为 `10^(-dB/20)`：`0` 表示 100% 干声直通，`inf` 或省略表示关闭回混（已移除易混淆的旧 `--post-dpdfnet-atten-db`）。
+- 开启 AEC + WPE + DPDFNet2 时，默认离线补偿 1472 点，开启二次 DPDFNet2 后补偿 2432 点（额外 60 ms 算法延迟）。`14_pre_polish.wav` 记录进入二次降噪前的信号，`13_post_nvidia_ans.wav` 记录其输出，`11`–`14` 均按原始时间对齐。
+- 主机回归测试：`python tests/check_post_dpdfnet.py BIN --model models/dpdfnet/dpdfnet2.onnx` 和 `python tests/check_live_pacing.py BIN --model models/dpdfnet/dpdfnet2.onnx --post-nvidia-dpdfnet`。板端 CPU 负载、延迟和长通话仍需真机验证。
