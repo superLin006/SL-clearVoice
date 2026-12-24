@@ -118,3 +118,17 @@ sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav second.wav --post-nvidia-d
 - `--dpdfnet-attn-limit-db` 与 `--dpdfnet-post-attn-limit-db` 复用模型四跳输入谱历史对齐混合，权重为 `10^(-dB/20)`：`0` 表示 100% 干声直通，`inf` 或省略表示关闭回混（已移除易混淆的旧 `--post-dpdfnet-atten-db`）。
 - 开启 AEC + WPE + DPDFNet2 时，默认离线补偿 1472 点，开启二次 DPDFNet2 后补偿 2432 点（额外 60 ms 算法延迟）。`14_pre_polish.wav` 记录进入二次降噪前的信号，`13_post_nvidia_ans.wav` 记录其输出，`11`–`14` 均按原始时间对齐。
 - 主机回归测试：`python tests/check_post_dpdfnet.py BIN --model models/dpdfnet/dpdfnet2.onnx` 和 `python tests/check_live_pacing.py BIN --model models/dpdfnet/dpdfnet2.onnx --post-nvidia-dpdfnet`。板端 CPU 负载、延迟和长通话仍需真机验证。
+
+### 505 弱声试听（B+ 两级保护）
+
+保留 B 的八麦 WPE、双 DPDFNet2 和 T32 H64。按下列命令选择保护范围，原有参数和默认入口保持不变：
+
+```sh
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav post.wav --protect-weak-speech
+sh scripts/replay_audio3a.sh "$PWD" input.raw10ch.wav distant.wav --protect-distant-speech
+```
+
+- `--protect-weak-speech` 只改第二次降噪：按相邻帧能量、谱峰和模型衰减量回混同一时刻的输入，辅音和微弱高频分别控制。
+- `--protect-distant-speech` 同时保护第一次降噪：近端语音门打开且回放参考不活跃时，使用连续帧的带限自相关和能量判断是否少量回混。
+- 与全频固定限制开关、`--no-post-nvidia-dpdfnet` 及 `--denoise-after-nvidia` 互斥（不受参数顺序影响）。
+- [实测与局限](../../docs/reviews/2026-12-23-505-speech.md)。**注意**：切换默认前仍需在非 505 的独立数据集及不同输入增益（±6 dB）下复核绝对阈值，并完成 RK3588 板端 CPU 负载与端到端实时延迟测量。

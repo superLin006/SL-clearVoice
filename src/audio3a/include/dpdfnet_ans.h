@@ -46,6 +46,13 @@ typedef struct {
  */
 int DPDFNetANS_Init(DPDFNetANS *eng, const char *model_onnx, int num_threads);
 
+/* First pass only. Call before each input block with the near-only decision. */
+void DPDFNetANS_SetNearSpeech(DPDFNetANS *eng, int near_only);
+
+/* Enable adaptive protection on the post-NVIDIA pass before streaming.
+ * Takes precedence over the fixed spectral blend. */
+void DPDFNetANS_EnableSpeechProtection(DPDFNetANS *eng);
+
 /* Configure before streaming. Blend with the time-aligned input spectrum.
  * Limits specify dry weights in dB, not a guarantee on the mixed magnitude. */
 void DPDFNetANS_SetBandAttenLimitDB(DPDFNetANS *eng, float low_max_atten_db,

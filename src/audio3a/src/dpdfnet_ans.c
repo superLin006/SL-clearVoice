@@ -32,6 +32,11 @@ struct DPDFNetOrtCtx {
     float  spec_in[DPDFNET_FREQ_BINS * 2];
     float  spec_e[DPDFNET_FREQ_BINS * 2];
 
+    int protect_weak;
+    int protect_distant, near_only;
+    int near_history[DPDFNET_LOOKAHEAD];
+    float voiced[DPDFNET_LOOKAHEAD];
+    float speech_hold, speech_mix, fricative_mix, hiss_cut;
     int use_band_mix;
     float dry_weight[DPDFNET_FREQ_BINS];
     float dry_history[DPDFNET_LOOKAHEAD][DPDFNET_FREQ_BINS * 2];
@@ -342,6 +347,121 @@ static int load_state_metadata(DPDFNetOrtCtx *ctx) {
     return 0;
 }
 
+/* Power in a one-sided, unnormalised 320-point Vorbis-windowed spectrum.
+ * The squared window sums to N/2. Exclude DC and Nyquist. */
+static float band_power(const float *spec, int begin, int end) {
+    float sum = 0.0f;
+    for (int k = begin; k < end; ++k)
+        sum += spec[2*k] * spec[2*k] + spec[2*k+1] * spec[2*k+1];
+    return sum * (4.0f / (DPDFNET_WIN_LEN * DPDFNET_WIN_LEN));
+}
+
+static float ramp(float x, float lo, float hi) {
+    float t = fminf(1.0f, fmaxf(0.0f, (x - lo) / (hi - lo)));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+/* Only for the second pass. The input has already passed AEC, RES, ANS
+ * and dereverb. Use the next two hops already buffered by the model for
+ * onset evidence, but mix ONLY the spectrum corresponding to this output. */
+static void protect_speech(DPDFNetOrtCtx *ctx, const float *dry) {
+    float *wet = ctx->spec_e;
+    const float *next = ctx->dry_history[(ctx->dry_pos + 1) % DPDFNET_LOOKAHEAD];
+    const float *later = ctx->dry_history[(ctx->dry_pos + 2) % DPDFNET_LOOKAHEAD];
+    float mid = band_power(dry, 5, 64);
+    float following = band_power(next, 5, 64);
+    float ahead = fminf(following, band_power(later, 5, 64));
+    /* Require a spectral peak as well as persistence. A broadband noise
+     * burst alone should not open the dry path. The peak share is
+     * dimensionless (both numerator and denominator use one-sided power). */
+    float peak = 0.0f;
+    for (int k = 5; k < 64; ++k)
+        peak = fmaxf(peak, band_power(next, k, k + 1));
+    float share = peak / (following + 1e-12f);
+    float evidence = ramp(sqrtf(ahead), 0.0018f, 0.006f) * ramp(share, 0.07f, 0.16f);
+    ctx->speech_hold = fmaxf(evidence, ctx->speech_hold * 0.90f);
+
+    /* Restore only a deep second-pass loss in the speech band. Smooth
+     * across hops and taper below 150 Hz and above 2.4 kHz. */
+    float present = ramp(sqrtf(mid), 0.00085f, 0.005f) * ramp(ctx->speech_hold, 0.08f, 0.70f);
+    float ratio = sqrtf(band_power(wet, 5, 64) / (mid + 1e-12f));
+    float mix = 0.80f * present * (1.0f - ramp(ratio, 0.06f, 0.50f));
+    ctx->speech_mix += (mix > ctx->speech_mix ? 0.78f : 0.45f) * (mix - ctx->speech_mix);
+
+    /* Reduce faint broadband hiss without dulling prominent fricatives.
+     * Fast release of attenuation, slower return in quiet intervals. */
+    float high = band_power(wet, 70, 160);
+    /* A fricative can outlast its vowel. Allow bright input only when
+     * the second pass has almost erased it near sustained speech. */
+    float dry_high = band_power(dry, 70, 160);
+    float high_ratio = sqrtf(high / (dry_high + 1e-12f));
+    float consonant = ramp(sqrtf(dry_high), 0.0014f, 0.0045f) *
+                      ramp(ctx->speech_hold, 0.10f, 0.55f) *
+                      (1.0f - ramp(high_ratio, 0.03f, 0.24f));
+    ctx->fricative_mix = fmaxf(0.60f * consonant, 0.40f * ctx->fricative_mix);
+    float bright = ramp(sqrtf(high), 0.001f, 0.006f);
+    float relative = ramp(sqrtf(high / (mid + 1e-5f)), 0.05f, 0.24f);
+    float cut = 0.46f * (1.0f - bright) * (1.0f - relative);
+    ctx->hiss_cut += (cut < ctx->hiss_cut ? 0.90f : 0.18f) * (cut - ctx->hiss_cut);
+
+    for (int k = 0; k < DPDFNET_FREQ_BINS; ++k) {
+        float w = ctx->speech_mix * ramp(k, 1, 4) * (1.0f - ramp(k, 48, 76));
+        float hf = ctx->fricative_mix * ramp(k, 36, 68);
+        w = fmaxf(w, hf);
+        float gain = 1.0f - ctx->hiss_cut * ramp(k, 54, 76) * (1.0f - ramp(hf, 0.0f, 0.60f));
+        for (int j = 2*k; j <= 2*k+1; ++j)
+            wet[j] = gain * ((1.0f - w) * wet[j] + w * dry[j]);
+    }
+}
+
+/* The first pass sees considerably more noise than the second. Require
+ * sustained periodic energy and an open near-end path on both sides of
+ * the model lookahead. The inverse power spectrum gives circular
+ * autocorrelation of the windowed speech band, not a pitch estimate. */
+static float periodicity(const DPDFNetOrtCtx *ctx, const float *spec) {
+    float power[DPDFNET_FREQ_BINS * 2] = {0};
+    float ac[DPDFNET_WIN_LEN];
+    for (int k = 4; k < 64; ++k)
+        power[2*k] = spec[2*k]*spec[2*k] + spec[2*k+1]*spec[2*k+1];
+    irfft320_inverse(ctx, power, ac);
+    float peak = 0.0f;
+    for (int i = 43; i <= 154; ++i) peak = fmaxf(peak, ac[i]);
+    return peak / (ac[0] + 1e-10f);
+}
+
+static void protect_distant(DPDFNetOrtCtx *ctx, const float *dry) {
+    int pos = ctx->dry_pos;
+    int next = (pos + 1) % DPDFNET_LOOKAHEAD;
+    int later = (pos + 2) % DPDFNET_LOOKAHEAD;
+    float energy = band_power(ctx->spec_in, 5, 64);
+    float voice = 0.0f;
+    if (ctx->near_only && energy > 0.0001f) {
+        voice = ramp(periodicity(ctx, ctx->spec_in), 0.42f, 0.63f) *
+                ramp(band_power(ctx->spec_in, 12, 56), 0.000012f, 0.00008f) *
+                ramp(energy, 0.0001f, 0.0006f);
+    }
+    float support = fminf(ctx->voiced[next], ctx->voiced[later]);
+    ctx->voiced[pos] = voice;
+    if (!ctx->near_only || !ctx->near_history[pos]) {
+        ctx->speech_hold = ctx->speech_mix = 0.0f;
+    } else {
+        ctx->speech_hold = fmaxf(support, 0.91f * ctx->speech_hold);
+        float mid = band_power(dry, 5, 64);
+        float ratio = sqrtf(band_power(ctx->spec_e, 5, 64) / (mid + 1e-12f));
+        float mix = 0.19f * ramp(ctx->speech_hold, 0.16f, 0.72f) *
+                    ramp(mid, 0.000012f, 0.00010f) *
+                    (1.0f - ramp(ratio, 0.04f, 0.24f));
+        ctx->speech_mix += (mix > ctx->speech_mix ? 0.75f : 0.35f) * (mix - ctx->speech_mix);
+    }
+    ctx->near_history[pos] = ctx->near_only;
+    if (ctx->speech_mix < 1e-5f) return;
+    for (int k = 0; k < DPDFNET_FREQ_BINS; ++k) {
+        float w = ctx->speech_mix * ramp(k, 2, 5) * (1.0f - 0.75f * ramp(k, 48, 96));
+        for (int j = 2*k; j <= 2*k+1; ++j)
+            ctx->spec_e[j] += w * (dry[j] - ctx->spec_e[j]);
+    }
+}
+
 static int run_single_hop(DPDFNetANS *eng, const float hop_in[DPDFNET_HOP_LEN], float hop_out[DPDFNET_HOP_LEN]) {
     DPDFNetOrtCtx *ctx = eng->ctx;
     const OrtApi *ort = ctx->ort;
@@ -373,12 +493,18 @@ static int run_single_hop(DPDFNetANS *eng, const float hop_in[DPDFNET_HOP_LEN], 
 
     /* The enhanced spectrum corresponds to the input four hops ago.
      * Mixing the current spectrum here creates a second attack 40 ms early. */
-    if (ctx->use_band_mix) {
+    if (ctx->use_band_mix || ctx->protect_weak || ctx->protect_distant) {
         float *dry = ctx->dry_history[ctx->dry_pos];
-        for (int k = 0; k < DPDFNET_FREQ_BINS; ++k) {
-            float w = ctx->dry_weight[k];
-            ctx->spec_e[2*k] = (1.0f - w) * ctx->spec_e[2*k] + w * dry[2*k];
-            ctx->spec_e[2*k+1] = (1.0f - w) * ctx->spec_e[2*k+1] + w * dry[2*k+1];
+        if (ctx->protect_weak) {
+            protect_speech(ctx, dry);
+        } else if (ctx->protect_distant) {
+            protect_distant(ctx, dry);
+        } else {
+            for (int k = 0; k < DPDFNET_FREQ_BINS; ++k) {
+                float w = ctx->dry_weight[k];
+                ctx->spec_e[2*k] = (1.0f - w) * ctx->spec_e[2*k] + w * dry[2*k];
+                ctx->spec_e[2*k+1] = (1.0f - w) * ctx->spec_e[2*k+1] + w * dry[2*k+1];
+            }
         }
         memcpy(dry, ctx->spec_in, sizeof(ctx->spec_in));
         ctx->dry_pos = (ctx->dry_pos + 1) % DPDFNET_LOOKAHEAD;
@@ -523,6 +649,10 @@ void DPDFNetANS_Reset(DPDFNetANS *eng) {
     ctx->pong = 0;
     memset(ctx->dry_history, 0, sizeof(ctx->dry_history));
     ctx->dry_pos = 0;
+    ctx->near_only = 0;
+    memset(ctx->near_history, 0, sizeof(ctx->near_history));
+    memset(ctx->voiced, 0, sizeof(ctx->voiced));
+    ctx->speech_hold = ctx->speech_mix = ctx->fricative_mix = ctx->hiss_cut = 0.0f;
 
     memset(eng->ana_hist, 0, sizeof(eng->ana_hist));
     memset(eng->ola_buf, 0, sizeof(eng->ola_buf));
@@ -532,6 +662,16 @@ void DPDFNetANS_Reset(DPDFNetANS *eng) {
     /* Pre-fill 1 hop (10ms) of silence so 256-sample P2P cadence never underruns out_fifo */
     float zeros[DPDFNET_HOP_LEN] = {0};
     dp_fifo_push(eng->out_fifo, &eng->out_w, &eng->out_count, zeros, DPDFNET_HOP_LEN);
+}
+
+void DPDFNetANS_SetNearSpeech(DPDFNetANS *eng, int near_only) {
+    if (!eng || !eng->ctx) return;
+    eng->ctx->protect_distant = 1;
+    eng->ctx->near_only = near_only != 0;
+}
+
+void DPDFNetANS_EnableSpeechProtection(DPDFNetANS *eng) {
+    if (eng && eng->ctx) eng->ctx->protect_weak = 1;
 }
 
 void DPDFNetANS_SetBandAttenLimitDB(DPDFNetANS *eng,
